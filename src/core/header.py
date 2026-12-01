@@ -32,6 +32,8 @@ import socket
 import html
 import csv
 import shlex
+import sqlite3
+import subprocess
 from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -56,8 +58,10 @@ try:
         QScrollArea, QGridLayout, QProgressBar
     )
     HAS_QT = True
+    _QT_IMPORT_ERROR = ""
 except ImportError as _e:
     HAS_QT = False
+    _QT_IMPORT_ERROR = str(_e)
     sys.stderr.write(f"PySide6 not available ({_e}) - GUI disabled, core tests still run\n")
 
     class _DummyMeta(type):
@@ -88,6 +92,13 @@ try:
     HAVE_JSONSCHEMA = True
 except ImportError:
     HAVE_JSONSCHEMA = False
+
+try:
+    import yaml
+    HAS_YAML = True
+except ImportError:
+    yaml = None
+    HAS_YAML = False
 
 # Constants
 APP_NAME = "opencode-config-editor"

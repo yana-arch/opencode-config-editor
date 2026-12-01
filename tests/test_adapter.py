@@ -82,3 +82,14 @@ def test_adapter_drives_main_window_tabs(qapp, tmp_path, monkeypatch):
     assert hasattr(win, "tab_providers") and hasattr(win, "_oc_tabs")
     assert len(win._oc_tabs) == 9
     win.close()
+
+
+def test_main_exits_cleanly_without_qt(monkeypatch, capsys):
+    monkeypatch.setattr(app, "HAS_QT", False)
+    monkeypatch.setattr(app, "_QT_IMPORT_ERROR", "undefined symbol: test")
+    with pytest.raises(SystemExit) as exc:
+        app.main()
+    assert exc.value.code == 1
+    err = capsys.readouterr().err
+    assert "PySide6 is required" in err
+    assert "undefined symbol: test" in err

@@ -139,18 +139,36 @@ install_deps() {
     # already-present package can't abort the whole script (set -e).
     local failed=""
     if have pacman; then
-        pacman -S --needed --noconfirm python || failed+=" python"
-        pacman -S --needed --noconfirm pyside6 || failed+=" pyside6"
+        # Never upgrade already-installed Arch packages individually with
+        # `pacman -S` (without -Syu): upgrading `pyside6` alone while leaving
+        # `qt6-base` / `shiboken6` behind causes a partial upgrade ABI break.
+        if ! have python3 && ! pacman -Q python >/dev/null 2>&1; then
+            pacman -S --needed --noconfirm python || failed+=" python"
+        fi
+        if have python3 && python3 -c "import PySide6.QtWidgets" >/dev/null 2>&1; then
+            echo "PySide6 đã sẵn sàng — bỏ qua cài đặt."
+        elif pacman -Q pyside6 >/dev/null 2>&1; then
+            echo "Cảnh báo: gói 'pyside6' đã cài nhưng không import được (có thể lệch phiên bản với qt6-base/shiboken6)."
+            echo "Hãy chạy 'sudo pacman -Syu' để đồng bộ toàn bộ hệ thống Qt6."
+        else
+            pacman -S --needed --noconfirm pyside6 || failed+=" pyside6"
+        fi
+        if have python3 && ! python3 -c "import yaml" >/dev/null 2>&1 && ! pacman -Q python-yaml >/dev/null 2>&1; then
+            pacman -S --needed --noconfirm python-yaml || failed+=" python-yaml"
+        fi
     elif have apt; then
         apt update || true
         apt install -y python3 || failed+=" python3"
         apt install -y python3-pyside6 || failed+=" python3-pyside6"
+        apt install -y python3-yaml || failed+=" python3-yaml"
     elif have dnf; then
         dnf install -y python3 || failed+=" python3"
         dnf install -y python3-pyside6 || failed+=" python3-pyside6"
+        dnf install -y python3-pyyaml || failed+=" python3-pyyaml"
     elif have zypper; then
         zypper --non-interactive install python3 || failed+=" python3"
         zypper --non-interactive install python3-PySide6 || failed+=" python3-PySide6"
+        zypper --non-interactive install python3-PyYAML || failed+=" python3-PyYAML"
     else
         echo "Cảnh báo: Không tìm thấy trình quản lý gói. Hãy tự cài python3 và PySide6" \
              "(pip install --user PySide6), rồi chạy lại với --no-deps."

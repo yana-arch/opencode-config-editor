@@ -260,6 +260,58 @@ def test_collect_applies_edit_still_in_focused_cell(providers_tab):
     assert _collect(tab)["providers"]["a"]["name"] == "Renamed display"
 
 
+def test_ensure_v2_providers_preserves_existing_v1_models():
+    data = {
+        "provider": {
+            "openai": {
+                "npm": "@ai-sdk/openai",
+                "options": {"apiKey": "sk-live"},
+                "models": {
+                    "gpt-4o": {"id": "gpt-4o", "name": "GPT-4o"},
+                    "gpt-4.1": {"id": "gpt-4.1", "name": "GPT-4.1"},
+                },
+            }
+        }
+    }
+    providers = app.ensure_v2_providers(data)
+    assert "provider" not in data
+    assert set(providers["openai"]["models"]) == {"gpt-4o", "gpt-4.1"}
+    assert providers["openai"]["package"] == "aisdk:@ai-sdk/openai"
+    assert providers["openai"]["settings"]["apiKey"] == "sk-live"
+    assert app.ensure_v2_providers({"providers": "bad"}) is None
+
+
+def test_restore_on_v1_config_keeps_existing_providers_and_models(providers_tab):
+    tab = providers_tab
+    tab.cfg.data = {
+        "provider": {
+            "openai": {
+                "npm": "@ai-sdk/openai",
+                "options": {"apiKey": "sk-keep"},
+                "models": {"gpt-4o": {"id": "gpt-4o", "name": "GPT-4o"}},
+            }
+        }
+    }
+    app.ProviderTrashStore().put(tab.path, "anthropic", {
+        "package": "aisdk:@ai-sdk/anthropic",
+        "models": {"claude-sonnet-4": {"modelID": "claude-sonnet-4"}},
+    })
+    tab.show_trash_chk.setChecked(True)
+    tab.refresh()
+    assert _keys(tab) == ["openai", "anthropic"]
+
+    _click(tab, 1, "Restore")
+    assert "provider" not in tab.cfg.data
+    assert set(tab.cfg.data["providers"]) == {"openai", "anthropic"}
+    assert "gpt-4o" in tab.cfg.data["providers"]["openai"]["models"]
+    assert "claude-sonnet-4" in tab.cfg.data["providers"]["anthropic"]["models"]
+    assert _keys(tab) == ["anthropic", "openai"]
+
+    tab.win.undo_once()
+    assert "providers" not in tab.cfg.data
+    assert "gpt-4o" in tab.cfg.data["provider"]["openai"]["models"]
+
+
 def test_collect_never_resurrects_provider_removed_in_raw(providers_tab):
     tab = providers_tab
     data = {"providers": {"b": dict(PROVIDERS["b"])}}   # Raw JSON dropped "a" and "c"

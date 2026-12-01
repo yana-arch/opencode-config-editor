@@ -12,6 +12,7 @@ ROOT = Path(__file__).resolve().parent
 SRC = ROOT / "src"
 OUT = ROOT / "opencode-config-editor.py"
 OUT_OPENCLAUDE = ROOT / "openclaude-config-editor.py"
+OUT_OMP = ROOT / "omp-config-editor.py"
 
 ORDER = [
     # --- core: generic, agent-agnostic ---
@@ -50,6 +51,13 @@ ORDER = [
     "adapters/openclaude/config.py",
     "adapters/openclaude/tabs.py",
     "adapters/openclaude/adapter.py",
+    # --- adapters/omp: oh-my-pi YAML + models.yml + mcp.json ---
+    "adapters/omp/constants.py",
+    "adapters/omp/yaml_io.py",
+    "adapters/omp/catalog.py",
+    "adapters/omp/config.py",
+    "adapters/omp/tabs.py",
+    "adapters/omp/adapter.py",
     # --- app: window + entrypoint ---
     "app/main_window.py",
     "app/main.py",
@@ -82,6 +90,11 @@ def build() -> None:
     oc_text = text.replace(marker, '_BUILD_DEFAULT_ADAPTER = "openclaude"', 1)
     OUT_OPENCLAUDE.write_text(oc_text, encoding="utf-8")
     print(f"Đã tạo {OUT_OPENCLAUDE} ({len(oc_text.splitlines())} dòng)")
+
+    # omp (oh-my-pi) artifact: defaults to the oh-my-pi adapter.
+    omp_text = text.replace(marker, '_BUILD_DEFAULT_ADAPTER = "oh-my-pi"', 1)
+    OUT_OMP.write_text(omp_text, encoding="utf-8")
+    print(f"Đã tạo {OUT_OMP} ({len(omp_text.splitlines())} dòng)")
 
     if _run_tests():
         print("Tất cả test PASS")

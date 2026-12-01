@@ -42,6 +42,29 @@ def match_models_against_catalog(key, models_dict, catalog, reference_provider=N
     return entries, ambiguous_data, fallback_data
 
 
+def ensure_v2_providers(data: dict) -> Optional[dict]:
+    """Ensure and return the native V2 `providers` map on `data`.
+
+    When `data` currently holds V1 `provider` entries, migrate them into
+    `providers` on first write so existing providers and models are never
+    shadowed or lost. Returns None if `providers` exists with a non-dict value.
+    """
+    current = data.get("providers")
+    if current is not None and not isinstance(current, dict):
+        return None
+    if current is None:
+        current = data["providers"] = {}
+    v1 = data.get("provider")
+    if isinstance(v1, dict):
+        raw_v1 = data.pop("provider")
+        if raw_v1:
+            tmp = {"provider": raw_v1}
+            _convert_providers(tmp, [])
+            for pid, cfg in tmp.get("providers", {}).items():
+                current.setdefault(pid, cfg)
+    return current
+
+
 class ProviderSettingsDialog(QDialog):
     """Form editor for V2 provider `settings`.
 
@@ -265,14 +288,20 @@ class ProvidersTab(QWidget):
         current = data.get("providers")
         return current if isinstance(current, dict) else section(data, "provider")
 
-    def _v2_providers(self) -> dict:
+    def _v2_providers(self) -> Optional[dict]:
         """Ensure and return the native V2 `providers` map."""
         if not self.app.cfg:
             return {}
-        current = self.app.cfg.data.get("providers")
-        if not isinstance(current, dict):
-            current = self.app.cfg.data["providers"] = {}
-        return current
+        return ensure_v2_providers(self.app.cfg.data)
+
+    def _require_v2_providers(self, title: str) -> Optional[dict]:
+        """Return writable V2 providers dict, or warn and return None."""
+        providers = self._v2_providers()
+        if not isinstance(providers, dict):
+            QMessageBox.warning(self, title,
+                                "The config's 'providers' value is not an object; fix it in Raw JSON")
+            return None
+        return providers
 
     def _cfg_path(self):
         """Path of the loaded config file; None (no file) means no trash."""
@@ -509,8 +538,12 @@ class ProvidersTab(QWidget):
             return
 
         name = name.strip()
-        providers = self._v2_providers()
-
+        if name in self._providers():
+            QMessageBox.warning(self, "Error", f"Provider '{name}' already exists")
+            return
+        providers = self._require_v2_providers("Add Provider")
+        if providers is None:
+            return
         if name in providers:
             QMessageBox.warning(self, "Error", f"Provider '{name}' already exists")
             return
@@ -592,6 +625,8 @@ class ProvidersTab(QWidget):
     def _restore_provider(self, name: str):
         """Copy a deleted provider back into the config. The trash entry stays
         until a successful save prunes it, so restore-then-discard loses nothing."""
+        if not self.app.cfg:
+            return
         path = self._cfg_path()
         entry = ProviderTrashStore().entries(path).get(name) if path is not None else None
         if entry is None:
@@ -599,16 +634,20 @@ class ProvidersTab(QWidget):
                                 f"'{name}' is no longer in the trash file")
             self.refresh()
             return
-        providers = self._v2_providers()
-        if not isinstance(providers, dict):
+        raw_v2 = self.app.cfg.data.get("providers")
+        if raw_v2 is not None and not isinstance(raw_v2, dict):
             QMessageBox.warning(self, "Restore Provider",
-                                "The config's 'provider' value is not an object; fix it in Raw JSON")
+                                "The config's 'providers' value is not an object; fix it in Raw JSON")
             return
-        if name in providers:
+        existing = self._providers()
+        if name in existing or any(PROVIDER_ID_RENAME.get(k, k) == name for k in existing):
             QMessageBox.warning(self, "Restore Provider",
                                 f"Provider '{name}' already exists; rename or remove it first")
             return
         self.app.snapshot_state()
+        providers = self._require_v2_providers("Restore Provider")
+        if providers is None:
+            return
         providers[name] = entry
         self.app.mark_dirty()
         self.refresh()
@@ -648,7 +687,9 @@ class ProvidersTab(QWidget):
             QMessageBox.warning(self, "Import Error", str(e))
             return
 
-        providers = self._v2_providers()
+        providers = self._require_v2_providers("Import Error")
+        if providers is None:
+            return
         added = 0
         updated = 0
 
@@ -684,9 +725,8 @@ class ProvidersTab(QWidget):
 
         # Fill the dialog's reference-provider combo (silently loads bundled catalog).
         try_load_bundled_catalog(self.app.model_catalog)
-        providers = self._v2_providers()
         dlg = FetchProviderModelsDialog(self, catalog=self.app.model_catalog,
-                                        providers=providers)
+                                        providers=self._providers())
         if dlg.exec() != QDialog.Accepted:
             return
 
@@ -698,6 +738,10 @@ class ProvidersTab(QWidget):
         selected = dlg.selected_models
         if not selected:
             QMessageBox.information(self, "Fetch", "No models selected.")
+            return
+
+        providers = self._require_v2_providers("Fetch")
+        if providers is None:
             return
 
         reference = dlg.reference_provider

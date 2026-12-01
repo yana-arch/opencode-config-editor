@@ -78,6 +78,21 @@ class CommandsTab(QWidget):
         return current if isinstance(current, dict) else (
             data.get("command", {}) if isinstance(data.get("command"), dict) else {})
 
+    def _v2_commands(self):
+        """Ensure and return the native V2 `commands` map, migrating V1 `command` first."""
+        data = self.app.cfg.data
+        current = data.get("commands")
+        if not isinstance(current, dict):
+            current = data["commands"] = {}
+        if isinstance(data.get("command"), dict):
+            raw_v1 = data.pop("command")
+            if raw_v1:
+                tmp = {"command": raw_v1}
+                _convert_commands(tmp, [])
+                for name, cfg in tmp.get("commands", {}).items():
+                    current.setdefault(name, cfg)
+        return current
+
     def refresh(self):
         self._update_table(self._commands())
 
@@ -132,7 +147,7 @@ class CommandsTab(QWidget):
                 "Use Edit to change it.")
             return
         self.app.snapshot_state()
-        commands = self.app.cfg.data.setdefault("commands", {})
+        commands = self._v2_commands()
         commands[name] = {k: val for k, val in v.items() if val not in (None, "")}
         self.app.mark_dirty()
         self.refresh()
@@ -155,7 +170,7 @@ class CommandsTab(QWidget):
                 self, "Command", f"A command named '{newname}' already exists.")
             return
         self.app.snapshot_state()
-        commands = self.app.cfg.data.setdefault("commands", {})
+        commands = self._v2_commands()
         merged = {k: val for k, val in v.items() if val not in (None, "")}
         if newname != name:
             commands.pop(name, None)
@@ -169,7 +184,7 @@ class CommandsTab(QWidget):
             if not name:
                 return
         self.app.snapshot_state()
-        commands = self.app.cfg.data.setdefault("commands", {})
+        commands = self._v2_commands()
         commands.pop(name, None)
         if not commands:
             self.app.cfg.data.pop("commands", None)

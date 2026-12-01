@@ -130,10 +130,25 @@ class AgentsTab(QWidget):
         if not self.app.cfg:
             return {}
         data = self.app.cfg.data
-        # V1 `agent` is read-only: edits always go to the V2 `agents` map.
+        # V1 `agent` is read-only: edits migrate it into V2 `agents` on first write.
         current = data.get("agents")
         return current if isinstance(current, dict) else (
             data.get("agent", {}) if isinstance(data.get("agent"), dict) else {})
+
+    def _v2_agents(self):
+        """Ensure and return the native V2 `agents` map, migrating V1 `agent` first."""
+        data = self.app.cfg.data
+        current = data.get("agents")
+        if not isinstance(current, dict):
+            current = data["agents"] = {}
+        if isinstance(data.get("agent"), dict):
+            raw_v1 = data.pop("agent")
+            if raw_v1:
+                tmp = {"agent": raw_v1}
+                _convert_agents(tmp, [])
+                for name, cfg in tmp.get("agents", {}).items():
+                    current.setdefault(name, cfg)
+        return current
 
     def refresh(self):
         self._update_table(self._agents())
@@ -194,7 +209,7 @@ class AgentsTab(QWidget):
                 "Use Edit to change it.")
             return
         self.app.snapshot_state()
-        agents = self.app.cfg.data.setdefault("agents", {})
+        agents = self._v2_agents()
         agents[name] = {k: val for k, val in v.items() if val not in (None, "")}
         self.app.mark_dirty()
         self.refresh()
@@ -219,7 +234,7 @@ class AgentsTab(QWidget):
                 self, "Agent", f"An agent named '{newname}' already exists.")
             return
         self.app.snapshot_state()
-        agents = self.app.cfg.data.setdefault("agents", {})
+        agents = self._v2_agents()
         merged = dict(cfg)  # preserve unknown keys (permission, options, tools, ...)
         for k, val in v.items():
             if val in (None, ""):
@@ -238,7 +253,7 @@ class AgentsTab(QWidget):
             if not name:
                 return
         self.app.snapshot_state()
-        agents = self.app.cfg.data.setdefault("agents", {})
+        agents = self._v2_agents()
         agents.pop(name, None)
         if not agents:
             self.app.cfg.data.pop("agents", None)

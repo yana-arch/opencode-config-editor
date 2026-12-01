@@ -44,6 +44,11 @@ _REGISTRY: Dict[str, AdapterSpec] = {}
 _DEFAULT: List[str] = []  # holds the name of the first-registered adapter
 
 
+_ADAPTER_ALIASES = {
+    "omp": "oh-my-pi",
+}
+
+
 def register_adapter(spec: AdapterSpec) -> AdapterSpec:
     """Register an adapter; the first one registered becomes the default."""
     _REGISTRY[spec.name] = spec
@@ -53,7 +58,8 @@ def register_adapter(spec: AdapterSpec) -> AdapterSpec:
 
 
 def get_adapter(name: str) -> Optional[AdapterSpec]:
-    return _REGISTRY.get(name)
+    canonical = _ADAPTER_ALIASES.get(name, name)
+    return _REGISTRY.get(canonical)
 
 
 def list_adapters() -> List[str]:

@@ -5,6 +5,15 @@ _BUILD_DEFAULT_ADAPTER = None
 
 def main():
     """Main application entry point"""
+    if not HAS_QT:
+        detail = f": {_QT_IMPORT_ERROR}" if _QT_IMPORT_ERROR else ""
+        sys.stderr.write(
+            f"Error: PySide6 is required to launch the GUI{detail}\n"
+            "Install or repair PySide6 (e.g. on Arch Linux run 'sudo pacman -Syu' "
+            "to sync Qt6/shiboken6/pyside6, or 'pip install --user PySide6').\n"
+        )
+        sys.exit(1)
+
     app = QApplication(sys.argv)
     app.setApplicationName(APP_NAME)
     app.setApplicationVersion(APP_VERSION)

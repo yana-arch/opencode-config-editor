@@ -254,17 +254,17 @@ class MainWindow(QMainWindow):
 
             mtools.addSeparator()
 
-        if "providers" in caps:
+        if "providers" in caps and hasattr(self, "tab_providers"):
             self.act_imp_provider = QAction("Import &Providers...", self)
             self.act_imp_provider.triggered.connect(self.tab_providers._import_providers)
             mtools.addAction(self.act_imp_provider)
 
-        if "mcp" in caps:
+        if "mcp" in caps and hasattr(self, "tab_mcp"):
             self.act_imp_mcp = QAction("Import &MCP Servers...", self)
             self.act_imp_mcp.triggered.connect(self.tab_mcp._import_servers)
             mtools.addAction(self.act_imp_mcp)
 
-        if "plugins" in caps:
+        if "plugins" in caps and hasattr(self, "tab_plugins"):
             self.act_imp_plugin = QAction("Import &Plugins...", self)
             self.act_imp_plugin.triggered.connect(self.tab_plugins._import_plugins)
             mtools.addAction(self.act_imp_plugin)
@@ -540,21 +540,10 @@ class MainWindow(QMainWindow):
             self.catalog_status.setText("No model catalog loaded")
 
     def _search(self, text: str):
-        """Search across all tabs"""
+        """Search across the active tab when it exposes a search box."""
         current_tab = self.tabs.currentWidget()
-
-        if current_tab is self.tab_providers:
-            self.tab_providers.search_edit.setText(text)
-        elif current_tab is self.tab_mcp:
-            self.tab_mcp.search_edit.setText(text)
-        elif current_tab is self.tab_plugins:
-            self.tab_plugins.search_edit.setText(text)
-        elif current_tab is self.tab_permission:
-            self.tab_permission.search_edit.setText(text)
-        elif current_tab is self.tab_agents:
-            self.tab_agents.search_edit.setText(text)
-        elif current_tab is self.tab_commands:
-            self.tab_commands.search_edit.setText(text)
+        if current_tab is not None and hasattr(current_tab, "search_edit"):
+            current_tab.search_edit.setText(text)
 
     def _browse(self):
         """Browse for a single config file (loads it into the matching slot)"""
@@ -872,6 +861,14 @@ class MainWindow(QMainWindow):
                 QMessageBox.warning(self, "Export Error", msg)
 
     def _reload(self):
+        if self.adapter and self.adapter.initial_load_fn:
+            if getattr(self, "oc_form_dirty", False) and not _confirm(
+                self, "Reload", "Discard unsaved changes and reload?"
+            ):
+                return
+            self.adapter.initial_load_fn(self)
+            self.status_bar.showMessage("Reloaded configuration")
+            return
         if self.cfg_oc is None and self.cfg_tui is None:
             return
         if (self.dirty_oc or self.dirty_tui) and not _confirm(
@@ -1000,7 +997,8 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, "Match & Format", "Open a config file first.")
             return
 
-        providers = section(self.cfg_oc.data, "provider")
+        providers = (section(self.cfg_oc.data, "providers")
+                     or section(self.cfg_oc.data, "provider"))
         if not providers:
             QMessageBox.information(
                 self, "Match & Format", "No providers found in the current config."
@@ -1058,9 +1056,13 @@ class MainWindow(QMainWindow):
 
     def _show_health_check(self):
         """Show Provider Health Check & Latency Ping dialog"""
+        if getattr(self, "_omp_providers_tab", None) is not None:
+            self._omp_providers_tab._health_check()
+            return
         providers = {}
         if hasattr(self, "cfg") and self.cfg and isinstance(self.cfg.data, dict):
-            providers = section(self.cfg.data, "provider")
+            providers = (section(self.cfg.data, "providers")
+                         or section(self.cfg.data, "provider"))
         # Project-scoped {file:...} API keys resolve against the config's dir.
         cfg_path = str(self.cfg_oc.path) if self.cfg_oc else ""
         dlg = ProviderHealthCheckDialog(self, providers=providers, config_path=cfg_path)
