@@ -42,6 +42,7 @@ class CrossConfigConverterDialog(QDialog):
         src_top = QHBoxLayout()
         self.src_type_combo = QComboBox()
         self.src_type_combo.addItem("Current Active OpenCode Config", "active_opencode")
+        self.src_type_combo.addItem("Current Active CLI Config (cli.json)", "active_cli")
         self.src_type_combo.addItem("Current Active OpenClaude Config", "active_openclaude")
         self.src_type_combo.addItem("Load from File...", "file")
         self.src_type_combo.addItem("Paste Custom JSON", "custom")
@@ -91,6 +92,8 @@ class CrossConfigConverterDialog(QDialog):
 
         self.tgt_format_combo = QComboBox()
         self.tgt_format_combo.addItem("OpenCode Config (opencode.json)", "opencode")
+        self.tgt_format_combo.addItem("OpenCode V2 Native (opencode.json)", "opencode_v2")
+        self.tgt_format_combo.addItem("OpenCode V2 CLI (cli.json)", "cli_v2")
         self.tgt_format_combo.addItem("OpenClaude Global (~/.openclaude.json / .mcp.json)", "openclaude_global")
         self.tgt_format_combo.addItem("OpenClaude Settings (settings.json)", "openclaude_settings")
         self.tgt_format_combo.addItem("OMP v1 Universal Bundle (omp.json)", "omp")
@@ -153,6 +156,11 @@ class CrossConfigConverterDialog(QDialog):
                 self.src_editor.setPlainText(json.dumps(self.source_data, indent=2, ensure_ascii=False))
             else:
                 self.src_editor.setPlainText("{\n  \"provider\": {}\n}")
+        elif src_type == "active_cli":
+            cfg = getattr(self.app_context, "cfg_tui", None) if self.app_context else None
+            data = dict(cfg.data) if cfg and isinstance(cfg.data, dict) else {}
+            self.source_data = data
+            self.src_editor.setPlainText(json.dumps(data, indent=2, ensure_ascii=False))
         elif src_type == "active_openclaude":
             layered = getattr(self.app_context, "oc_layered", None) if self.app_context else None
             if layered is not None:
@@ -230,6 +238,32 @@ class CrossConfigConverterDialog(QDialog):
         target_fmt = self.tgt_format_combo.currentData()
         comps = self._get_selected_components()
         src_fmt = detect_config_format(self.source_data)
+
+        # Native V2 conversion is field-level (not via the OMP intermediate,
+        # which intentionally drops fields the other agents do not have).
+        if target_fmt in ("opencode_v2", "cli_v2"):
+            if target_fmt == "opencode_v2":
+                source = self.source_data
+                if src_fmt == "cli_v2":
+                    self.converted_data, notes = {}, []
+                    self.unmapped_keys = ["cli.json cannot be converted to opencode.json"]
+                elif src_fmt == "omp":
+                    source = import_from_omp(self.source_data, "opencode", comps)
+                    self.converted_data, notes = opencode_to_v2(source)
+                else:
+                    self.converted_data, notes = opencode_to_v2(source)
+            else:
+                if src_fmt == "cli_v2":
+                    self.converted_data, notes = self.source_data, []
+                else:
+                    self.converted_data, notes = tui_to_cli(self.source_data)
+            self.unmapped_keys = [n for n in notes if "ignored" in n]
+            self.unmapped_label.setText(
+                "Migration notes: " + "; ".join(notes) if notes else "")
+            self.unmapped_label.setVisible(bool(notes))
+            self.out_editor.setPlainText(
+                json.dumps(self.converted_data, indent=2, ensure_ascii=False))
+            return
 
         # 1. Normalize source to OMP bundle first as intermediate universal format
         if src_fmt == "omp":
@@ -326,12 +360,14 @@ class CrossConfigConverterDialog(QDialog):
         # Apply merges into in-memory data (or writes straight to disk for OpenClaude) and
         # then reloads the tabs. Any pending form/Raw edit lives only in the tab widgets
         # until Save, so refresh would silently drop it. Settle those edits first.
-        if target_fmt == "opencode":
+        if target_fmt in ("opencode", "opencode_v2"):
             unsaved = (
                 bool(getattr(self.app_context, "dirty_oc", False))
                 or bool(getattr(self.app_context, "dirty_tui", False))
                 or bool(getattr(getattr(self.app_context, "tab_raw", None), "_modified", False))
             )
+        elif target_fmt == "cli_v2":
+            unsaved = bool(getattr(self.app_context, "dirty_tui", False))
         else:
             unsaved = (
                 bool(getattr(self.app_context, "oc_form_dirty", False))
@@ -343,6 +379,24 @@ class CrossConfigConverterDialog(QDialog):
                 return
             if action == "save":
                 self.app_context._save()
+
+        if target_fmt in ("opencode_v2", "cli_v2"):
+            cfg = (self.app_context.cfg if target_fmt == "opencode_v2"
+                   else getattr(self.app_context, "cfg_tui", None))
+            if cfg is None:
+                QMessageBox.information(self, "Format Mismatch",
+                                        "No matching config is currently open.")
+                return
+            if not _confirm(self, "Apply Config",
+                            f"Merge converted V2 settings into the active {target_fmt} config?"):
+                return
+            self.app_context.snapshot_state("opencode" if target_fmt == "opencode_v2" else "tui")
+            cfg.data = deep_merge(cfg.data, copy.deepcopy(self.converted_data))
+            self.app_context.mark_dirty("opencode" if target_fmt == "opencode_v2" else "tui")
+            self.app_context.refresh_tabs()
+            QMessageBox.information(self, "Success", "Applied native V2 configuration.")
+            self.accept()
+            return
 
         if target_fmt == "opencode" and getattr(self.app_context, "cfg", None):
             if not _confirm(self, "Apply Config", "Merge converted settings into current OpenCode configuration?"):

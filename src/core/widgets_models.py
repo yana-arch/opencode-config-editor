@@ -167,7 +167,7 @@ class ModelsManagerDialog(QDialog):
         self.provider_cfg = provider_cfg
         self.models = dict(provider_cfg.get("models", {})) if isinstance(provider_cfg.get("models"), dict) else {}
         # Options staged by a Fetch from API, committed only on accept.
-        self._pending_options = None
+        self._pending_settings = None
         self.setWindowTitle(f"Models - {provider_key}")
         self.resize(900, 600)
 
@@ -225,13 +225,15 @@ class ModelsManagerDialog(QDialog):
         self._update_table()
 
     def accept(self):
-        """Commit the working copy: models plus any staged endpoint options."""
-        if self._pending_options is not None:
-            if self._pending_options:
-                self.provider_cfg["options"] = copy.deepcopy(self._pending_options)
-            else:
+        """Commit the working copy: models plus any staged V2 provider settings."""
+        if self._pending_settings is not None:
+            if self._pending_settings:
+                self.provider_cfg["settings"] = copy.deepcopy(self._pending_settings)
                 self.provider_cfg.pop("options", None)
-            self._pending_options = None
+            else:
+                self.provider_cfg.pop("settings", None)
+                self.provider_cfg.pop("options", None)
+            self._pending_settings = None
         super().accept()
 
     def _fetch_from_api(self):
@@ -287,7 +289,7 @@ class ModelsManagerDialog(QDialog):
 
         # The endpoint config is staged on the dialog and committed in accept();
         # until then the live provider is untouched, so Cancel reverts it all.
-        self._pending_options = copy.deepcopy(prov.get("options", {}))
+        self._pending_settings = copy.deepcopy(prov.get("settings", prov.get("options", {})))
         self.models = dict(prov["models"])
         self._update_table()
 

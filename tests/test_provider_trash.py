@@ -61,9 +61,10 @@ def test_store_file_is_private(tmp_path):
 # --- opencode Providers tab -----------------------------------------------
 
 PROVIDERS = {
-    "a": {"npm": "@ai-sdk/openai", "name": "Alpha", "options": {"apiKey": "sk-a"}},
-    "b": {"npm": "@ai-sdk/anthropic"},
-    "c": {"options": {"apiKey": "sk-c"}},          # no npm/name on purpose
+    "a": {"package": "aisdk:@ai-sdk/openai", "name": "Alpha",
+          "settings": {"apiKey": "sk-a"}},
+    "b": {"package": "aisdk:@ai-sdk/anthropic"},
+    "c": {"settings": {"apiKey": "sk-c"}},        # no package/name on purpose
 }
 
 
@@ -73,7 +74,7 @@ def providers_tab(qapp, tmp_path, monkeypatch):
     snapshot/mark_dirty protocol."""
     monkeypatch.setattr(app, "USER_CONFIG_DIR", tmp_path / "appdata")  # backups
     path = tmp_path / "opencode.json"
-    path.write_text(json.dumps({"provider": copy.deepcopy(PROVIDERS)}), encoding="utf-8")
+    path.write_text(json.dumps({"providers": copy.deepcopy(PROVIDERS)}), encoding="utf-8")
     cfg = app.ConfigFile(path, "opencode")
     assert cfg.load()
 
@@ -132,8 +133,8 @@ def _trash_of(path):
 def test_remove_moves_provider_to_trash(providers_tab):
     tab = providers_tab
     _click(tab, 0, "Remove")
-    assert "a" not in tab.cfg.data["provider"]
-    assert "a" not in _collect(tab)["provider"]
+    assert "a" not in tab.cfg.data["providers"]
+    assert "a" not in _collect(tab)["providers"]
     assert tab.win.dirty
     assert _trash_of(tab.path) == {"a": PROVIDERS["a"]}
     assert _keys(tab) == ["b", "c"]                 # hidden until "Show deleted"
@@ -154,7 +155,7 @@ def test_remove_keeps_uncommitted_inline_edit(providers_tab):
     tab = providers_tab
     tab.rows[0][1].edit.setText("@ai-sdk/edited")    # editingFinished not fired yet
     _click(tab, 0, "Remove")
-    assert _trash_of(tab.path)["a"]["npm"] == "@ai-sdk/edited"
+    assert _trash_of(tab.path)["a"]["package"] == "@ai-sdk/edited"
 
 
 def test_undo_restore_and_save_prunes_trash(providers_tab):
@@ -163,20 +164,20 @@ def test_undo_restore_and_save_prunes_trash(providers_tab):
     _click(tab, 0, "Remove")
     tab.win.undo_once()
     tab.refresh()
-    assert "a" in tab.cfg.data["provider"]
+    assert "a" in tab.cfg.data["providers"]
     assert _keys(tab) == ["a", "b", "c"]            # undone: no longer listed as deleted
 
     _click(tab, 0, "Remove")
     assert _keys(tab) == ["b", "c", "a"]
     _click(tab, 2, "Restore")
-    assert tab.cfg.data["provider"]["a"] == PROVIDERS["a"]
+    assert tab.cfg.data["providers"]["a"] == PROVIDERS["a"]
     assert _keys(tab) == ["a", "b", "c"]
     assert "a" in _trash_of(tab.path)               # kept until a successful save
 
     ok, msg = tab.cfg.save(_collect(tab))
     assert ok, msg
     saved = json.loads(tab.path.read_text())
-    assert saved["provider"] == PROVIDERS
+    assert saved["providers"] == PROVIDERS
     assert "_deleted" not in tab.path.read_text()
     assert _trash_of(tab.path) == {}
 
@@ -202,7 +203,7 @@ def test_remove_aborts_cleanly_when_trash_unwritable(providers_tab):
     trash_file.write_text("{corrupt", encoding="utf-8")
     _click(tab, 0, "Remove")
     assert tab.warnings                              # error shown
-    assert tab.cfg.data["provider"] == PROVIDERS     # nothing removed
+    assert tab.cfg.data["providers"] == PROVIDERS     # nothing removed
     assert not tab.win.dirty and not tab.win.undo.can_undo()
     assert trash_file.read_text() == "{corrupt"
 
@@ -210,9 +211,9 @@ def test_remove_aborts_cleanly_when_trash_unwritable(providers_tab):
 def test_rename_via_key_cell_renames_in_place(providers_tab):
     tab = providers_tab
     tab.table.item(0, 0).setText("renamed")
-    assert set(tab.cfg.data["provider"]) == {"renamed", "b", "c"}
-    assert tab.cfg.data["provider"]["renamed"] == PROVIDERS["a"]
-    assert set(_collect(tab)["provider"]) == {"renamed", "b", "c"}   # no duplicate
+    assert set(tab.cfg.data["providers"]) == {"renamed", "b", "c"}
+    assert tab.cfg.data["providers"]["renamed"] == PROVIDERS["a"]
+    assert set(_collect(tab)["providers"]) == {"renamed", "b", "c"}   # no duplicate
     assert tab.win.dirty
     _click(tab, 0, "Remove")                        # row buttons follow the new key
     assert set(_trash_of(tab.path)) == {"renamed"}
@@ -226,7 +227,7 @@ def test_rename_collision_is_refused_even_when_hidden_by_search(providers_tab):
     tab.table.item(0, 0).setText("   ")
     assert _keys(tab) == ["b"]                      # both reverted
     assert len(tab.warnings) == 2
-    assert tab.cfg.data["provider"] == PROVIDERS
+    assert tab.cfg.data["providers"] == PROVIDERS
     assert not tab.win.dirty
 
 
@@ -235,40 +236,40 @@ def test_cleared_npm_is_dropped_not_written_empty(providers_tab):
     edit = tab.rows[1][1]                           # provider "b"
     edit.edit.setText("")
     edit.edit.editingFinished.emit()
-    providers = _collect(tab)["provider"]
-    assert "npm" not in providers["b"]
-    assert providers["c"] == PROVIDERS["c"]         # never gains "npm": ""
+    providers = _collect(tab)["providers"]
+    assert "package" not in providers["b"]
+    assert providers["c"] == PROVIDERS["c"]         # never gains "package": ""
 
 
 def test_inline_edit_survives_table_rebuilds(providers_tab):
     tab = providers_tab
     edit = tab.rows[0][1]                           # provider "a"
-    edit.edit.setText("@ai-sdk/new")
+    edit.edit.setText("aisdk:@ai-sdk/new")
     edit.edit.editingFinished.emit()
     tab.search_edit.setText("zzz")
     tab.search_edit.setText("")
     tab.show_trash_chk.setChecked(True)
-    assert tab.rows[0][1].value() == "@ai-sdk/new"
-    assert _collect(tab)["provider"]["a"]["npm"] == "@ai-sdk/new"
+    assert tab.rows[0][1].value() == "aisdk:@ai-sdk/new"
+    assert _collect(tab)["providers"]["a"]["package"] == "aisdk:@ai-sdk/new"
     assert tab.win.dirty
 
 
 def test_collect_applies_edit_still_in_focused_cell(providers_tab):
     tab = providers_tab
     tab.rows[0][2].edit.setText("Renamed display")  # e.g. Save shortcut, no focus-out
-    assert _collect(tab)["provider"]["a"]["name"] == "Renamed display"
+    assert _collect(tab)["providers"]["a"]["name"] == "Renamed display"
 
 
 def test_collect_never_resurrects_provider_removed_in_raw(providers_tab):
     tab = providers_tab
-    data = {"provider": {"b": dict(PROVIDERS["b"])}}   # Raw JSON dropped "a" and "c"
+    data = {"providers": {"b": dict(PROVIDERS["b"])}}   # Raw JSON dropped "a" and "c"
     tab.collect(data)
-    assert data == {"provider": {"b": PROVIDERS["b"]}}
+    assert data == {"providers": {"b": PROVIDERS["b"]}}
 
 
 def test_search_tolerates_non_object_provider(providers_tab):
     tab = providers_tab
-    tab.cfg.data["provider"]["x"] = None
+    tab.cfg.data["providers"]["x"] = None
     tab.refresh()
     tab.search_edit.setText("x")
     assert _keys(tab) == ["x"]

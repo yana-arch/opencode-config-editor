@@ -135,7 +135,7 @@ def test_openclaude_source_and_apply_use_layered_config(silent_dialogs, tmp_path
     win.oc_layered.load()
 
     dlg = _dialog(win)
-    dlg.src_type_combo.setCurrentIndex(1)
+    dlg.src_type_combo.setCurrentIndex(dlg.src_type_combo.findData("active_openclaude"))
     source = json.loads(dlg.src_editor.toPlainText())
     assert source["numStartups"] == 3
     assert "memory" in source["mcpServers"]
@@ -189,7 +189,7 @@ def test_apply_cancel_keeps_unsaved_tui_theme_edit(qapp, monkeypatch, tmp_path):
     monkeypatch.setattr(app, "PROVIDER_TRASH_FILE", tmp_path / "deleted-providers.json")
 
     win = app.MainWindow(tmp_path)
-    win.tab_tui.theme_edit.set_value("typed-theme")
+    win.tab_tui.theme_name.set_value("typed-theme")
     win.dirty_tui = True
 
     dlg = app.CrossConfigConverterDialog(win, app_context=win)
@@ -197,6 +197,6 @@ def test_apply_cancel_keeps_unsaved_tui_theme_edit(qapp, monkeypatch, tmp_path):
     dlg.src_editor.setPlainText(json.dumps({"mcp": {"fs": {"type": "local", "command": ["npx"]}}}))
     dlg._apply_to_active()
 
-    assert win.tab_tui.theme_edit.value() == "typed-theme"
+    assert win.tab_tui.theme_name.value() == "typed-theme"
     assert "mcp" not in (win.cfg.data or {})
 

@@ -1,15 +1,19 @@
 # Plugins tab
 def _name_of_plugin(entry) -> str:
-    """Extract plugin name/specifier from string or [name, options] tuple."""
+    """Extract a plugin name from a V2 directive or a V1 tuple entry."""
     if isinstance(entry, str):
-        return entry.strip()
+        return entry.strip().lstrip("-")
+    if isinstance(entry, dict) and isinstance(entry.get("package"), str):
+        return entry["package"].strip()
     if isinstance(entry, (list, tuple)) and entry and isinstance(entry[0], str):
-        return entry[0].strip()
+        return entry[0].strip().lstrip("-")
     return ""
 
 
 def _opts_of_plugin(entry) -> Optional[dict]:
-    """Extract options dict from [name, options] tuple, if any."""
+    """Extract options from a V2 object or a V1 tuple entry, if any."""
+    if isinstance(entry, dict) and isinstance(entry.get("options"), dict):
+        return entry["options"]
     if isinstance(entry, (list, tuple)) and len(entry) >= 2 and isinstance(entry[1], dict):
         return entry[1]
     return None
@@ -90,9 +94,15 @@ class PluginsTab(QWidget):
         layout.addWidget(self.status_label)
 
     def _get_raw_plugins(self) -> list:
-        """Get plugin list from config data."""
-        plugins = self.app.cfg.data.get("plugin", []) if self.app.cfg else []
-        return plugins if isinstance(plugins, list) else []
+        """Get the V2 `plugins` array (V1 `plugin` is read-only)."""
+        if not self.app.cfg:
+            return []
+        data = self.app.cfg.data
+        current = data.get("plugins")
+        if isinstance(current, list):
+            return current
+        legacy = data.get("plugin")
+        return legacy if isinstance(legacy, list) else []
 
     def _display_entries(self) -> List[Any]:
         """Combine active plugins from config and remembered-disabled ones."""
@@ -119,7 +129,8 @@ class PluginsTab(QWidget):
 
     def _active_names(self) -> set:
         """Names currently present in the config's plugin[] list."""
-        return {_name_of_plugin(e) for e in self._get_raw_plugins()} - {""}
+        return {_name_of_plugin(e) for e in self._get_raw_plugins()
+                if not (isinstance(e, str) and e.strip().startswith("-"))} - {""}
 
     def _disabled_names(self) -> set:
         """Remembered-disabled names that are not enabled in the config.
@@ -128,6 +139,10 @@ class PluginsTab(QWidget):
         from a stale legacy file), so migrating old state can never silently
         re-disable a plugin the user has since re-enabled."""
         disabled = self.state_store.get_disabled(self.app.cfg.path) if self.app.cfg else set()
+        # V2 expresses disablement as "-name" directives in the plugins array.
+        for entry in self._get_raw_plugins():
+            if isinstance(entry, str) and entry.startswith("-"):
+                disabled.add(entry[1:])
         return set(disabled) - self._active_names() - self._removed
 
     def _filter_plugins(self, text: str):
@@ -214,7 +229,7 @@ class PluginsTab(QWidget):
         total = self.table.rowCount()
         en = sum(1 for cb in self._visible_cbs.values() if cb.isChecked())
         self.status_label.setText(
-            f"{total} plugins ({en} enabled). Disabled plugins are remembered in cache with options intact."
+            f"{total} plugins ({en} enabled). V2 disables plugins with '-name' directives."
         )
 
     def refresh(self):
@@ -443,20 +458,19 @@ class PluginsTab(QWidget):
         the visible `cbs`.
         """
         disabled_names = self._disabled_names()
-        active = []
-        disabled_dict = {}
+        directives = []
 
         for name, entry in self._entries.items():
             if name in self._removed:
                 continue
             if self._checked.get(name, True) and name not in disabled_names:
-                active.append(entry)
+                opts = _opts_of_plugin(entry)
+                directives.append({"package": name, "options": opts} if opts else name)
             else:
-                disabled_dict[name] = entry
+                directives.append("-" + name)
 
-        data["plugin"] = active
-        if self.app.cfg:
-            self.state_store.set_disabled(self.app.cfg.path, disabled_dict)
+        data["plugins"] = directives
+        data.pop("plugin", None)
         self._removed.clear()
 
 

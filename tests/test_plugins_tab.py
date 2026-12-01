@@ -44,7 +44,7 @@ def _remove(tab, fake, name):
 
 
 def test_remove_is_staged_until_save(qapp, tmp_path, monkeypatch):
-    """F3: Remove must not touch the store; only collect() (Save) does."""
+    """V2: disable becomes a '-name' directive; Remove drops it on Save."""
     store = app.PluginStateStore()
     store.path = tmp_path / "plugin-state.json"
     store._data = {}
@@ -54,26 +54,22 @@ def test_remove_is_staged_until_save(qapp, tmp_path, monkeypatch):
                   store=store, cfg_path=cfg_file)
     tab.cbs["gone"].setChecked(False)
     tab.collect(tab.app.cfg.data)          # Save persists the disable
-
-    assert store.get_entries(cfg_file) == {"gone": ["gone", {"lang": "vi"}]}
+    assert "-gone" in tab.app.cfg.data["plugins"]
 
     monkeypatch.setattr(app, "_confirm", lambda *a, **k: True)
     row = tab._find_plugin_row("gone")
     tab.table.selectRow(row)
     tab._remove_selected()
-
-    # Still in the store: Undo/Reload can restore it.
-    assert store.get_entries(cfg_file) == {"gone": ["gone", {"lang": "vi"}]}
     assert "gone" in tab._removed
 
-    # Reload (refresh) restores the row from the store.
     tab.refresh()
+    # Reload re-derives the disabled plugin from the '-gone' directive.
     assert "gone" in tab._entries
 
-    # Save persists the removal.
     tab._removed.add("gone")
     tab.collect(tab.app.cfg.data)
-    assert store.get_entries(cfg_file) == {}
+    assert "gone" not in tab.app.cfg.data["plugins"]
+    assert "-gone" not in tab.app.cfg.data["plugins"]
 
 
 def test_collect_with_active_filter_keeps_hidden_plugins(qapp, tmp_path):
@@ -90,7 +86,7 @@ def test_collect_with_active_filter_keeps_hidden_plugins(qapp, tmp_path):
     assert tab.table.rowCount() == 1          # only the match is shown
 
     tab.collect(tab.app.cfg.data)
-    assert sorted(tab.app.cfg.data["plugin"]) == ["alpha", "beta", "gamma"]
+    assert sorted(tab.app.cfg.data["plugins"]) == ["alpha", "beta", "gamma"]
 
 
 def test_enabled_plugin_wins_over_stale_store_entry(qapp, tmp_path):

@@ -14,6 +14,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/en/2.0.0/).
 ## [Unreleased]
 
 ### Added
+- **Native OpenCode V2**: OpenCode tabs now write the V2 schema — `permissions[]`/`policies[]`, `agents`, `commands`, `providers.package`/`settings`/`modelID`, `mcp.servers` with `disabled` and `timeout.{catalog,execution}`, `snapshots`, `media`, `update`, `experimental.subagent_depth`, array `skills`, compaction `keep.tokens`/`buffer`, plus `references`, `websearch`, `warming`, `worktree`, `timezone`, `automations`. V1 files still load and are shown read-only.
+- **cli.json**: the *CLI / TUI* tab reads/writes `~/.config/opencode/cli.json` (all 19 groups). A V1 `tui.json` is migrated into memory once and never overwritten; there is no project-local CLI config.
+- **V2 converter**: Tools → Universal Config Converter gained *OpenCode V2 Native* and *OpenCode V2 CLI* targets with a preview and per-field migration notes.
+- **Format helpers**: `src/core/format_v2.py` holds pure V1→V2 conversion functions shared by the tabs, file migration and the converter.
+- **Provider Settings dialog**: the *Settings...* button on the Providers tab now opens a form instead of a raw JSON box — Base URL, API key (masked with an eye toggle), Enterprise URL, three timeouts (unset / false / milliseconds), plus a JSON area for custom keys. Load from file and Paste from clipboard still work.
+
+### Changed
+- The validator uses both official draft 2020-12 schemas (`config.json`, `v2/cli.json`) and warns separately about V1 fields ignored by V2; raw-only JSON keys are still preserved.
 - **Soft-delete providers (opencode + openclaude)**: *Remove* moves a provider into the
   editor's own `~/.config/opencode-config-editor/deleted-providers.json` (mode 0600, it holds
   API keys) instead of flagging it inside the agent config (opencode silently ignores unknown

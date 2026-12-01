@@ -1,32 +1,29 @@
-# TUI tab
+# Terminal-client settings editor (OpenCode V2 cli.json).
+#
+# V1 tui.json keys are no longer written: V2 reads the legacy file once as a
+# migration source and ignores it afterwards.  Conversion happens in
+# core.format_v2 / MainWindow._make_cli_config.
 class TuiPluginEditor(QWidget):
-    """Manage the tui.json `plugin` list + `plugin_enabled` state map.
+    """Manage V2 `plugins` directives in cli.json.
 
-    The `plugin` list entries may be plain strings or `[name, {opts}]` tuples;
-    tuple-form options are preserved verbatim. A plugin is disabled by setting
-    `plugin_enabled[name] = false` (it stays in the `plugin` list, so the
-    disabled state is remembered and can be re-enabled — mirroring the
-    settings.json PluginsTab behaviour).
+    Entries are strings (``"pkg"`` or ``"-pkg"`` to disable) or objects
+    ``{"package": ..., "options": {...}}``.  No editor-side state cache is
+    needed: disablement is expressed in the file itself.
     """
 
     def __init__(self, app):
         super().__init__()
         self.app = app
-        self.cbs = {}
-        self.state_store = TuiPluginStateStore()
         self._entry_map = {}
 
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
-
         top = QHBoxLayout()
         self.search_edit = QLineEdit()
         self.search_edit.setPlaceholderText("Search plugins...")
         self.search_edit.textChanged.connect(self._filter)
         top.addWidget(self.search_edit)
-        for text, slot in [("+ Add", self._add), ("Remove", self._remove),
-                           ("Enable All", lambda: self._set_all(True)),
-                           ("Disable All", lambda: self._set_all(False))]:
+        for text, slot in [("+ Add", self._add), ("Remove", self._remove)]:
             b = QPushButton(text)
             b.clicked.connect(slot)
             top.addWidget(b)
@@ -41,8 +38,7 @@ class TuiPluginEditor(QWidget):
         self.table.setSelectionMode(QTableWidget.ExtendedSelection)
         lay.addWidget(self.table)
 
-        self.status = QLabel("Disabled plugins stay enabled/disabled via the editor cache "
-                             "(no new attribute is written into tui.json).")
+        self.status = QLabel("Disabled plugins use V2 '-name' directives in cli.json.")
         self.status.setWordWrap(True)
         self.status.setStyleSheet("color: gray;")
         lay.addWidget(self.status)
@@ -50,15 +46,15 @@ class TuiPluginEditor(QWidget):
     @staticmethod
     def _name_of(entry):
         if isinstance(entry, str):
-            return entry
-        if isinstance(entry, list) and entry and isinstance(entry[0], str):
-            return entry[0]
+            return entry[1:] if entry.startswith("-") else entry
+        if isinstance(entry, dict) and isinstance(entry.get("package"), str):
+            return entry["package"]
         return ""
 
     @staticmethod
     def _opts_of(entry):
-        if isinstance(entry, list) and len(entry) >= 2 and isinstance(entry[1], dict):
-            return entry[1]
+        if isinstance(entry, dict) and isinstance(entry.get("options"), dict):
+            return entry["options"]
         return None
 
     @property
@@ -66,74 +62,31 @@ class TuiPluginEditor(QWidget):
         return self.app.cfg_tui.data if self.app.cfg_tui else {}
 
     def _entries(self):
-        plugin = self._data.get("plugin", [])
-        return plugin if isinstance(plugin, list) else []
-
-    def _cfg_path(self):
-        return self.app.cfg_tui.path if self.app.cfg_tui else None
-
-    def _active_names(self):
-        return {self._name_of(e) for e in self._entries()}
+        value = self._data.get("plugins", [])
+        return value if isinstance(value, list) else []
 
     def _is_enabled(self, name):
-        return name in self._active_names()
+        return any(not (isinstance(e, str) and e.startswith("-"))
+                   and self._name_of(e) == name for e in self._entries())
 
     def _migrate_file_flag(self):
-        """Move disabled plugins that exist in the `plugin` list into the editor
-        cache, and keep every other `plugin_enabled` entry in the file.
-
-        `plugin_enabled` is schema-valid for names the editor has no `plugin`
-        entry for (built-in TUI plugins) and for `true` values, so those must
-        survive untouched (OC-09).
-        """
-        data = self._data
-        path = self._cfg_path()
-        if path is None or not isinstance(data.get("plugin_enabled"), dict):
-            return
-        flagged = {n for n, v in data["plugin_enabled"].items() if v is False}
-        plugin = data.get("plugin", [])
-        migrated = set()
-        if flagged:
-            kept = []
-            for entry in plugin:
-                name = self._name_of(entry)
-                if name in flagged:
-                    self.state_store.set_entry(path, name, entry)
-                    migrated.add(name)
-                else:
-                    kept.append(entry)
-            if kept:
-                data["plugin"] = kept
-            else:
-                data.pop("plugin", None)
-        # Everything the editor does not own stays in the file: `true` entries,
-        # and `false` entries for names absent from the `plugin` list (built-in
-        # TUI plugins the editor cannot re-enable from here).
-        residual = {k: v for k, v in data["plugin_enabled"].items()
-                    if not (v is False and k in migrated)}
-        if residual:
-            data["plugin_enabled"] = residual
-        else:
-            data.pop("plugin_enabled", None)
+        """Compatibility no-op: plugin_enabled is a V1-only key."""
+        return
 
     def _display_entries(self):
-        path = self._cfg_path()
-        store = self.state_store.get_entries(path) if path else {}
-        active = list(self._entries())
-        active_names = {self._name_of(e) for e in active}
-        for name in sorted(store.keys()):
-            if name not in active_names:
-                active.append(store[name])
-        return active
+        entries = []
+        seen = set()
+        for entry in self._entries():
+            name = self._name_of(entry)
+            if name and name in seen:
+                continue
+            if name:
+                seen.add(name)
+            entries.append(entry)
+        return entries
 
     def refresh(self):
         self._migrate_file_flag()
-        path = self._cfg_path()
-        if path is not None:
-            active_names = self._active_names()
-            stale = [n for n in self.state_store.get_entries(path) if n in active_names]
-            if stale:
-                self.state_store.clear(path, stale)
         self._update_table(self._display_entries())
 
     def _filter(self, text):
@@ -141,19 +94,16 @@ class TuiPluginEditor(QWidget):
             self.refresh()
             return
         text = text.lower()
-        entries = [e for e in self._display_entries() if text in self._name_of(e).lower()]
-        self._update_table(entries)
+        self._update_table([e for e in self._display_entries()
+                            if text in self._name_of(e).lower()])
 
     def _update_table(self, entries):
         self.table.blockSignals(True)
         self.table.setRowCount(len(entries))
-        self.cbs = {}
         self._entry_map = {}
         for row, entry in enumerate(entries):
             name = self._name_of(entry)
-            opts = self._opts_of(entry)
             self._entry_map[name] = entry
-
             cb = QCheckBox()
             cb.setChecked(self._is_enabled(name))
             cb.stateChanged.connect(lambda _, n=name: self._toggle(n))
@@ -163,90 +113,47 @@ class TuiPluginEditor(QWidget):
             cl.setAlignment(Qt.AlignCenter)
             cl.addWidget(cb)
             self.table.setCellWidget(row, 0, cell)
-            self.cbs[name] = cb
-
             self.table.setItem(row, 1, QTableWidgetItem(name))
             self.table.setItem(row, 2, QTableWidgetItem(
-                "(custom options)" if opts is not None else ""))
+                "(options)" if self._opts_of(entry) is not None else ""))
         self.table.blockSignals(False)
         self._update_status()
 
     def _update_status(self):
         n = self.table.rowCount()
-        en = sum(1 for cb in self.cbs.values() if cb.isChecked())
+        en = sum(1 for name in self._entry_map if self._is_enabled(name))
         self.status.setText(f"{n} plugins ({en} enabled)")
 
-    def _toggle(self, name: str):
-        path = self._cfg_path()
-        if path is None:
-            return
+    def _write(self, entries):
         self.app.snapshot_state("tui")
-        entry = self._entry_map.get(name, name)
-        if self.cbs[name].isChecked():
-            plugin = self._data.setdefault("plugin", [])
-            if not isinstance(plugin, list):
-                plugin = self._data["plugin"] = []
-            if all(self._name_of(e) != name for e in plugin):
-                plugin.append(entry)
-            self.state_store.remove_entry(path, name)
+        if entries:
+            self._data["plugins"] = entries
         else:
-            plugin = [e for e in self._data.get("plugin", []) if self._name_of(e) != name]
-            if plugin:
-                self._data["plugin"] = plugin
-            else:
-                self._data.pop("plugin", None)
-            self.state_store.set_entry(path, name, entry)
+            self._data.pop("plugins", None)
         self.app.mark_dirty("tui")
-        self._update_status()
+        self.refresh()
 
-    def _set_all(self, enabled: bool):
-        path = self._cfg_path()
-        if path is None:
-            return
-        self.app.snapshot_state("tui")
-        if enabled:
-            store = self.state_store.get_entries(path)
-            plugin = self._data.setdefault("plugin", [])
-            if not isinstance(plugin, list):
-                plugin = self._data["plugin"] = []
-            active_names = {self._name_of(e) for e in plugin}
-            for name, entry in store.items():
-                if name not in active_names:
-                    plugin.append(entry)
-            self.state_store.clear(path)
+    def _toggle(self, name):
+        entries = self._entries()
+        if self._is_enabled(name):
+            entries = [e for e in entries if self._name_of(e) != name]
+            entries.append("-" + name)
         else:
-            for entry in self._data.get("plugin", []):
-                name = self._name_of(entry)
-                if name:
-                    self.state_store.set_entry(path, name, entry)
-            self._data.pop("plugin", None)
-        for cb in self.cbs.values():
-            cb.blockSignals(True)
-            cb.setChecked(enabled)
-            cb.blockSignals(False)
-        self.app.mark_dirty("tui")
-        self._update_status()
+            entries = [e for e in entries if not (
+                isinstance(e, str) and e.lstrip("-") == name)]
+            entries.append(self._entry_map.get(name, name))
+        self._write(entries)
 
     def _add(self):
-        name, ok = QInputDialog.getText(self, "Add Plugin", "Plugin (npm spec):",
-                                        QLineEdit.Normal, "@opencode/plugin-example")
+        name, ok = QInputDialog.getText(self, "Add CLI plugin", "Plugin package:",
+                                        QLineEdit.Normal, "opencode-example-plugin")
         if not ok or not name.strip():
             return
         name = name.strip()
-        all_names = {self._name_of(e) for e in self._display_entries()}
-        if name in all_names:
+        if any(self._name_of(e) == name for e in self._entries()):
             QMessageBox.warning(self, "Error", f"Plugin '{name}' already exists")
             return
-        self.app.snapshot_state("tui")
-        path = self._cfg_path()
-        if path is not None:
-            self.state_store.remove_entry(path, name)
-        plugin = self._data.setdefault("plugin", [])
-        if not isinstance(plugin, list):
-            plugin = self._data["plugin"] = []
-        plugin.append(name)
-        self.app.mark_dirty("tui")
-        self.refresh()
+        self._write(self._entries() + [name])
 
     def _remove(self):
         rows = sorted({i.row() for i in self.table.selectedItems()}, reverse=True)
@@ -255,124 +162,214 @@ class TuiPluginEditor(QWidget):
             return
         if not _confirm(self, "Remove Plugins", f"Remove {len(rows)} selected plugins?"):
             return
-        self.app.snapshot_state("tui")
         names = {self.table.item(r, 1).text() if self.table.item(r, 1) else "" for r in rows}
-        plugin = [e for e in self._data.get("plugin", []) if self._name_of(e) not in names]
-        if plugin:
-            self._data["plugin"] = plugin
-        else:
-            self._data.pop("plugin", None)
-        path = self._cfg_path()
-        if path is not None:
-            self.state_store.clear(path, names)
-        self.app.mark_dirty("tui")
-        self.refresh()
+        self._write([e for e in self._entries() if self._name_of(e) not in names])
 
     def collect(self, data):
-        """Leave `plugin_enabled` alone: entries the editor does not own are
-        preserved verbatim (migrated ones were already dropped on refresh)."""
-        pass
+        """Plugin edits are applied directly to cfg_tui.data by _write()."""
+        return
 
 
-class TuiTab(BaseTab):
-    """Editor for the tui.json schema."""
+class CliTab(BaseTab):
+    """Editor for the native V2 cli.json schema (terminal client only)."""
 
     def __init__(self, app):
         super().__init__(app)
         form = QFormLayout(self)
 
-        self.schema_edit = MaskedLineEdit("", field_name="schema")
-        self.schema_edit.edit.editingFinished.connect(self._t("schema"))
-        form.addRow("$schema", self.schema_edit)
+        def combo(label, options, group, parent=form):
+            w = QComboBox()
+            for text, value in options:
+                w.addItem(text, value)
+            w.currentIndexChanged.connect(self._t(group))
+            parent.addRow(label, w)
+            return w
 
-        self.theme_edit = MaskedLineEdit("", field_name="theme")
-        self.theme_edit.edit.editingFinished.connect(self._t("theme"))
-        form.addRow("Theme", self.theme_edit)
+        def check(label, group, parent=form):
+            w = QCheckBox(label)
+            w.stateChanged.connect(self._t(group))
+            parent.addRow("", w)
+            return w
 
-        self.diff_combo = QComboBox()
-        for x in ["", "auto", "stacked"]:
-            self.diff_combo.addItem(x or "(auto)", x)
-        self.diff_combo.currentIndexChanged.connect(self._t("diff"))
-        form.addRow("Diff style", self.diff_combo)
+        def spin(label, minimum, maximum, group, parent=form, special=None):
+            w = QSpinBox()
+            w.setRange(minimum, maximum)
+            if special is not None:
+                w.setSpecialValueText(special)
+            w.valueChanged.connect(self._t(group))
+            parent.addRow(label, w)
+            return w
 
-        self.mouse = QCheckBox("Enable mouse capture")
-        self.mouse.stateChanged.connect(self._t("mouse"))
-        form.addRow("Mouse", self.mouse)
+        def dspin(label, minimum, maximum, decimals, group, parent=form):
+            w = QDoubleSpinBox()
+            w.setRange(minimum, maximum)
+            w.setDecimals(decimals)
+            w.valueChanged.connect(self._t(group))
+            parent.addRow(label, w)
+            return w
 
-        self.scroll_speed = QDoubleSpinBox()
-        self.scroll_speed.setRange(0.001, 1000)
-        self.scroll_speed.setDecimals(3)
-        self.scroll_speed.setValue(1.0)
-        self.scroll_speed.valueChanged.connect(self._t("scroll"))
-        form.addRow("Scroll speed", self.scroll_speed)
+        def text(label, group, parent=form):
+            w = MaskedLineEdit("", field_name=label)
+            w.edit.editingFinished.connect(self._t(group))
+            parent.addRow(label, w)
+            return w
 
-        self.scroll_acc = QCheckBox("Enable scroll acceleration")
-        self.scroll_acc.stateChanged.connect(self._t("scroll"))
-        form.addRow("Scroll acceleration", self.scroll_acc)
+        def group_box(title):
+            box = QGroupBox(title)
+            lay = QFormLayout(box)
+            form.addRow(box)
+            return lay
 
-        self.cursor_style = QComboBox()
-        for x in ["", "block", "underline", "line", "default"]:
-            self.cursor_style.addItem(x or "(inherit)", x)
-        self.cursor_style.currentIndexChanged.connect(self._t("cursor"))
-        form.addRow("Cursor style", self.cursor_style)
+        # --- root ---
+        self.schema_edit = text("$schema", "schema")
+        self.animations = check("Animations", "animations")
+        self.highlights = check("Show release highlights", "highlights")
+        self.mouse = check("Enable mouse capture", "mouse")
 
+        # --- appearance ---
+        ap = group_box("Appearance")
+        self.theme_name = text("Theme name", "theme", ap)
+        self.theme_mode = combo("Theme mode", [("(default)", ""), ("system", "system"),
+                                                ("dark", "dark"), ("light", "light")], "theme", ap)
+        self.cursor_style = combo("Cursor style", [("(inherit)", ""), ("block", "block"),
+                                                    ("underline", "underline"), ("line", "line"),
+                                                    ("default", "default")], "cursor", ap)
         self.cursor_blink = QCheckBox("Blinking cursor")
         self.cursor_blink.stateChanged.connect(self._t("cursor"))
-        form.addRow("Cursor blinking", self.cursor_blink)
+        ap.addRow("Cursor blinking", self.cursor_blink)
 
-        self.leader_timeout = QSpinBox()
-        self.leader_timeout.setRange(0, 10**6)
-        self.leader_timeout.setSpecialValueText("(unset)")
-        self.leader_timeout.valueChanged.connect(self._t("leader"))
-        form.addRow("Leader timeout (ms)", self.leader_timeout)
+        # --- input ---
+        inp = group_box("Input / scrolling / prompt")
+        self.scroll_speed = dspin("Scroll speed", 0.001, 1000, 3, "scroll", inp)
+        self.scroll_acc = QCheckBox("Scroll acceleration")
+        self.scroll_acc.stateChanged.connect(self._t("scroll"))
+        inp.addRow("Scroll acceleration", self.scroll_acc)
+        self.prompt_editor = QCheckBox("Include active editor file")
+        self.prompt_editor.stateChanged.connect(self._t("prompt"))
+        inp.addRow("Prompt editor context", self.prompt_editor)
+        self.prompt_paste = combo("Large paste display", [("(default)", ""),
+                                                          ("compact", "compact"), ("full", "full")],
+                                  "prompt", inp)
+        self.prompt_preview = QCheckBox("Image attachment preview")
+        self.prompt_preview.stateChanged.connect(self._t("prompt"))
+        inp.addRow("Prompt image preview", self.prompt_preview)
 
-        att = QGroupBox("Attention")
-        aform = QFormLayout(att)
-        self.att_enabled = QCheckBox("Enabled")
-        self.att_enabled.stateChanged.connect(self._t("attention"))
-        aform.addRow("Enabled", self.att_enabled)
-        self.att_notif = QCheckBox("Notifications")
+        # --- session ---
+        sess = group_box("Session")
+        self.sess_sidebar = combo("Sidebar", [("(default)", ""), ("auto", "auto"),
+                                              ("hide", "hide")], "session", sess)
+        self.sess_scrollbar = QCheckBox("Transcript scrollbar")
+        self.sess_scrollbar.stateChanged.connect(self._t("session"))
+        sess.addRow("Scrollbar", self.sess_scrollbar)
+        self.sess_submit = combo("Submit scroll", [("(default)", ""), ("bottom", "bottom"),
+                                                   ("keep", "keep")], "session", sess)
+        self.sess_thinking = combo("Reasoning", [("(default)", ""), ("show", "show"),
+                                                 ("hide", "hide")], "session", sess)
+        self.sess_grouping = combo("Grouping", [("(default)", ""), ("auto", "auto"),
+                                                ("none", "none")], "session", sess)
+        self.sess_image = QCheckBox("Transcript images")
+        self.sess_image.stateChanged.connect(self._t("session"))
+        sess.addRow("Image preview", self.sess_image)
+        self.sess_tps = QCheckBox("Show tokens/second")
+        self.sess_tps.stateChanged.connect(self._t("session"))
+        sess.addRow("TPS footer", self.sess_tps)
+        self.sess_markdown = combo("Markdown", [("(default)", ""), ("source", "source"),
+                                                ("rendered", "rendered")], "session", sess)
+        self.sess_location = combo("New session location", [("(default)", ""),
+                                                            ("launch", "launch"),
+                                                            ("inherit", "inherit")], "session", sess)
+        self.sess_perms = combo("Permissions", [("(default)", ""), ("prompt", "prompt"),
+                                                ("autoaccept", "autoaccept")], "session", sess)
+
+        # --- tabs ---
+        tabs = group_box("Session tabs")
+        self.tabs_mode = combo("Mode", [("(default)", ""), ("auto", "auto"),
+                                        ("on", "on"), ("off", "off")], "tabs", tabs)
+        self.tabs_scope = combo("Scope", [("(default)", ""), ("cwd", "cwd"),
+                                          ("global", "global")], "tabs", tabs)
+        self.tabs_layout = combo("Layout", [("(default)", ""),
+                                            ("horizontal", "horizontal"),
+                                            ("vertical", "vertical")], "tabs", tabs)
+        self.tabs_indicators = combo("Indicators", [("(default)", ""),
+                                                    ("status", "status"),
+                                                    ("numbers", "numbers")], "tabs", tabs)
+
+        # --- diffs ---
+        diffs = group_box("Diffs")
+        self.diffs_source = combo("Initial scope", [("(default)", ""),
+                                                    ("branch", "branch"),
+                                                    ("committed", "committed"),
+                                                    ("working", "working"),
+                                                    ("turn", "turn")], "diffs", diffs)
+        self.diffs_wrap = combo("Wrap", [("(default)", ""), ("word", "word"),
+                                         ("none", "none")], "diffs", diffs)
+        self.diffs_tree = QCheckBox("Show file tree")
+        self.diffs_tree.stateChanged.connect(self._t("diffs"))
+        diffs.addRow("File tree", self.diffs_tree)
+        self.diffs_single = QCheckBox("Only selected patch")
+        self.diffs_single.stateChanged.connect(self._t("diffs"))
+        diffs.addRow("Single patch", self.diffs_single)
+        self.diffs_view = combo("View", [("(default)", ""), ("auto", "auto"),
+                                         ("split", "split"), ("unified", "unified")],
+                                "diffs", diffs)
+
+        # --- attention ---
+        att = group_box("Alerts")
+        self.att_notif = QCheckBox("System notifications")
         self.att_notif.stateChanged.connect(self._t("attention"))
-        aform.addRow("Notifications", self.att_notif)
-        self.att_sound = QCheckBox("Sound")
+        att.addRow("Notifications", self.att_notif)
+        self.att_sound = QCheckBox("Attention sounds")
         self.att_sound.stateChanged.connect(self._t("attention"))
-        aform.addRow("Sound", self.att_sound)
-        self.att_volume = QDoubleSpinBox()
-        self.att_volume.setRange(0, 1)
-        self.att_volume.setDecimals(2)
-        self.att_volume.setValue(0.4)
-        self.att_volume.valueChanged.connect(self._t("attention"))
-        aform.addRow("Volume", self.att_volume)
-        form.addRow(att)
+        att.addRow("Sound", self.att_sound)
+        self.att_volume = dspin("Volume", 0, 1, 2, "attention", att)
+        self.att_pack = text("Sound pack", "attention", att)
 
-        self.prompt_h = QSpinBox()
-        self.prompt_h.setRange(0, 10**6)
-        self.prompt_h.setSpecialValueText("(unset)")
-        self.prompt_h.valueChanged.connect(self._t("prompt"))
-        form.addRow("Prompt max height", self.prompt_h)
+        # --- terminal / mini ---
+        term = group_box("Terminal")
+        self.term_title = QCheckBox("Update terminal title")
+        self.term_title.stateChanged.connect(self._t("terminal"))
+        term.addRow("Title", self.term_title)
+        self.term_copy = combo("Copy on selection", [("(default)", ""),
+                                                     ("manual", "manual"),
+                                                     ("select", "select")], "terminal", term)
 
-        # max_width is `int > 0 | "auto"`; 0 stays "(unset)" and a checkbox
-        # selects the literal "auto" value (OC-15).
-        pw_row = QWidget()
-        pw_lay = QHBoxLayout(pw_row)
-        pw_lay.setContentsMargins(0, 0, 0, 0)
-        self.prompt_w = QSpinBox()
-        self.prompt_w.setRange(0, 10**6)
-        self.prompt_w.setSpecialValueText("(unset)")
-        self.prompt_w.valueChanged.connect(self._t("prompt"))
-        pw_lay.addWidget(self.prompt_w)
-        self.prompt_w_auto = QCheckBox("auto")
-        self.prompt_w_auto.toggled.connect(self._t("prompt"))
-        pw_lay.addWidget(self.prompt_w_auto)
-        self.prompt_w_auto.toggled.connect(self.prompt_w.setDisabled)
-        form.addRow("Prompt max width", pw_row)
+        mini = group_box("Mini interface")
+        for key, label in (("thinking", "Reasoning"), ("tools", "Tool calls"),
+                           ("shell_output", "Shell output"), ("turn_summary", "Turn summary"),
+                           ("footer", "Footer"), ("splash", "Splash")):
+            w = combo(label, [("(default)", ""), ("show", "show"), ("hide", "hide")],
+                      "mini", mini)
+            setattr(self, "mini_" + key, w)
+        self.mini_spinner = text("Work spinner", "mini", mini)
+        self.mini_mono = QCheckBox("Monochrome output")
+        self.mini_mono.stateChanged.connect(self._t("mini"))
+        mini.addRow("Monochrome", self.mini_mono)
+        self.mini_replay = QCheckBox("Replay history")
+        self.mini_replay.stateChanged.connect(self._t("mini"))
+        mini.addRow("Replay", self.mini_replay)
+        self.mini_limit = spin("Replay limit", 0, 10**6, "mini", mini, "(unset)")
 
+        # --- keybinds / plugins / debug ---
+        kb = group_box("Keybindings")
+        self.leader_key = text("Leader key", "keybinds", kb)
+        self.leader_timeout = spin("Leader timeout (ms)", 0, 10**6, "leader", kb, "(unset)")
+        kb.addRow(QLabel("Other command bindings: edit 'keybinds' in Raw JSON."))
+
+        pl = group_box("CLI plugins")
         self.plugins = TuiPluginEditor(app)
-        form.addRow("Plugins", self.plugins)
+        pl.addRow(self.plugins)
 
-        info = QLabel("The `keybinds` map is edited in the Raw JSON tab.")
-        info.setWordWrap(True)
-        form.addRow(info)
+        dbg = group_box("Debug / experiments")
+        self.debug_devtools = QCheckBox("DevTools bar")
+        self.debug_devtools.stateChanged.connect(self._t("debug"))
+        dbg.addRow("DevTools", self.debug_devtools)
+        self.debug_timing = QCheckBox("First-draw timing")
+        self.debug_timing.stateChanged.connect(self._t("debug"))
+        dbg.addRow("Timing", self.debug_timing)
+        self.debug_tokens = combo("Turn tokens", [("(unset)", ""), ("off", False),
+                                                  ("on", True), ("verbose", "verbose")],
+                                  "debug", dbg)
+        dbg.addRow(QLabel("experimental / keybinds / attention.sounds: Raw JSON."))
 
     def _t(self, group):
         def _h(*_):
@@ -380,77 +377,189 @@ class TuiTab(BaseTab):
             self.app.mark_dirty("tui")
         return _h
 
+    @staticmethod
+    def _node(data, key):
+        node = data.get(key)
+        return dict(node) if isinstance(node, dict) else {}
+
+    def _toggle_group(self, name):
+        return name in self._touched
+
+    def _put_node(self, data, key, node):
+        self._put(data, key, node or None, None)
+
+    def _collect_shows(self, node, prefix="mini_"):
+        for key in ("thinking", "tools", "shell_output", "turn_summary", "footer", "splash"):
+            self._put(node, key, getattr(self, prefix + key).currentData() or "", "")
+
     def refresh(self):
         data = self.app.cfg_tui.data if self.app.cfg_tui else {}
         self.schema_edit.set_value(data.get("$schema", ""))
-        self.theme_edit.set_value(data.get("theme", ""))
-        self._set_combo(self.diff_combo, data.get("diff_style", ""), 0)
+        self._set_checked(self.animations, data.get("animations", False))
+        self._set_checked(self.highlights, data.get("highlights", True))
         self._set_checked(self.mouse, data.get("mouse", True))
-        self._set_double(self.scroll_speed, data.get("scroll_speed", 1.0))
-        acc = data.get("scroll_acceleration") if isinstance(data.get("scroll_acceleration"), dict) else {}
-        self._set_checked(self.scroll_acc, acc.get("enabled", False))
+
+        theme = data.get("theme") if isinstance(data.get("theme"), dict) else {}
+        self._set_text(self.theme_name.edit, theme.get("name", ""))
+        self._set_combo(self.theme_mode, theme.get("mode", ""), 0)
         cursor = data.get("cursor") if isinstance(data.get("cursor"), dict) else {}
         self._set_combo(self.cursor_style, cursor.get("style", ""), 0)
         self._set_checked(self.cursor_blink, cursor.get("blinking", False))
-        self._set_spin(self.leader_timeout, data.get("leader_timeout"))
+
+        scroll = data.get("scroll") if isinstance(data.get("scroll"), dict) else {}
+        self._set_double(self.scroll_speed, scroll.get("speed", 1.0))
+        self._set_checked(self.scroll_acc, scroll.get("acceleration", False))
+        prompt = data.get("prompt") if isinstance(data.get("prompt"), dict) else {}
+        self._set_checked(self.prompt_editor, prompt.get("editor", False))
+        self._set_combo(self.prompt_paste, prompt.get("paste", ""), 0)
+        self._set_checked(self.prompt_preview, prompt.get("image_preview", True))
+
+        for key, widget in (
+            ("sidebar", self.sess_sidebar), ("submit_scroll", self.sess_submit),
+            ("thinking", self.sess_thinking), ("grouping", self.sess_grouping),
+            ("markdown", self.sess_markdown), ("new_location", self.sess_location),
+            ("permissions", self.sess_perms)):
+            self._set_combo(widget, (data.get("session") or {}).get(key, ""), 0)
+        session = data.get("session") if isinstance(data.get("session"), dict) else {}
+        for key, widget in (("scrollbar", self.sess_scrollbar),
+                            ("image_preview", self.sess_image), ("tps", self.sess_tps)):
+            self._set_checked(widget, session.get(key, False))
+
+        tabs = data.get("tabs") if isinstance(data.get("tabs"), dict) else {}
+        for key, widget in (("mode", self.tabs_mode), ("scope", self.tabs_scope),
+                            ("layout", self.tabs_layout), ("indicators", self.tabs_indicators)):
+            self._set_combo(widget, tabs.get(key, ""), 0)
+
+        diffs = data.get("diffs") if isinstance(data.get("diffs"), dict) else {}
+        for key, widget in (("source", self.diffs_source), ("wrap", self.diffs_wrap),
+                            ("view", self.diffs_view)):
+            self._set_combo(widget, diffs.get(key, ""), 0)
+        self._set_checked(self.diffs_tree, diffs.get("tree", True))
+        self._set_checked(self.diffs_single, diffs.get("single", False))
+
         att = data.get("attention") if isinstance(data.get("attention"), dict) else {}
-        self._set_checked(self.att_enabled, att.get("enabled", False))
         self._set_checked(self.att_notif, att.get("notifications", False))
         self._set_checked(self.att_sound, att.get("sound", False))
         self._set_double(self.att_volume, att.get("volume", 0.4))
-        prompt = data.get("prompt") if isinstance(data.get("prompt"), dict) else {}
-        self._set_spin(self.prompt_h, prompt.get("max_height"))
-        pw = prompt.get("max_width")
-        is_auto = pw == "auto"
-        self.prompt_w_auto.blockSignals(True)
-        self.prompt_w_auto.setChecked(is_auto)
-        self.prompt_w_auto.blockSignals(False)
-        self.prompt_w.setDisabled(is_auto)
-        self._set_spin(self.prompt_w, None if is_auto else pw)
+        self._set_text(self.att_pack.edit, att.get("sound_pack", ""))
+
+        term = data.get("terminal") if isinstance(data.get("terminal"), dict) else {}
+        self._set_checked(self.term_title, term.get("title", True))
+        self._set_combo(self.term_copy, term.get("copy", ""), 0)
+
+        mini = data.get("mini") if isinstance(data.get("mini"), dict) else {}
+        for key in ("thinking", "tools", "shell_output", "turn_summary", "footer", "splash"):
+            self._set_combo(getattr(self, "mini_" + key), mini.get(key, ""), 0)
+        self._set_text(self.mini_spinner.edit, mini.get("work_spinner", ""))
+        self._set_checked(self.mini_mono, mini.get("mono", False))
+        self._set_checked(self.mini_replay, mini.get("replay", True))
+        self._set_spin(self.mini_limit, mini.get("replay_limit"))
+
+        keybinds = data.get("keybinds") if isinstance(data.get("keybinds"), dict) else {}
+        self._set_text(self.leader_key.edit, keybinds.get("leader", ""))
+        self._set_spin(self.leader_timeout, (data.get("leader") or {}).get("timeout"))
+
+        debug = data.get("debug") if isinstance(data.get("debug"), dict) else {}
+        self._set_checked(self.debug_devtools, debug.get("devtools", False))
+        self._set_checked(self.debug_timing, debug.get("timing", False))
+        self._set_combo(self.debug_tokens, debug.get("turn_tokens", ""), 0)
         self.plugins.refresh()
 
     def collect(self, data):
         if "schema" in self._touched:
-            v = self.schema_edit.value()
-            data["$schema"] = v if v else None
-            if not v:
-                data.pop("$schema", None)
+            self._put(data, "$schema", self.schema_edit.value(), "")
+        for key, widget in (("animations", self.animations),
+                            ("highlights", self.highlights), ("mouse", self.mouse)):
+            if key in self._touched:
+                data[key] = widget.isChecked()
+
         if "theme" in self._touched:
-            self._put(data, "theme", self.theme_edit.value(), "")
-        if "diff" in self._touched:
-            self._put(data, "diff_style", self.diff_combo.currentData() or "", "")
-        if "mouse" in self._touched:
-            data["mouse"] = self.mouse.isChecked()
-        if "scroll" in self._touched:
-            self._put(data, "scroll_speed", self.scroll_speed.value(), 1.0)
-            self._put(data, "scroll_acceleration",
-                      {"enabled": self.scroll_acc.isChecked()} if self.scroll_acc.isChecked() else None, None)
+            node = self._node(data, "theme")
+            self._put(node, "name", self.theme_name.value(), "")
+            self._put(node, "mode", self.theme_mode.currentData() or "", "")
+            self._put_node(data, "theme", node)
         if "cursor" in self._touched:
-            cursor = data.setdefault("cursor", {})
-            self._put(cursor, "style", self.cursor_style.currentData() or "", "")
-            self._put(cursor, "blinking", self.cursor_blink.isChecked(), False)
-            if not cursor:
-                data.pop("cursor", None)
-        if "leader" in self._touched:
-            self._put(data, "leader_timeout", self.leader_timeout.value() or None, None)
-        if "attention" in self._touched:
-            att = data.setdefault("attention", {})
-            self._put(att, "enabled", self.att_enabled.isChecked(), False)
-            self._put(att, "notifications", self.att_notif.isChecked(), False)
-            self._put(att, "sound", self.att_sound.isChecked(), False)
-            self._put(att, "volume", self.att_volume.value(), 0.4)
-            if not att:
-                data.pop("attention", None)
+            node = self._node(data, "cursor")
+            self._put(node, "style", self.cursor_style.currentData() or "", "")
+            node["blinking"] = self.cursor_blink.isChecked()
+            self._put_node(data, "cursor", node)
+        if "scroll" in self._touched:
+            node = self._node(data, "scroll")
+            node["speed"] = self.scroll_speed.value()
+            node["acceleration"] = self.scroll_acc.isChecked()
+            self._put_node(data, "scroll", node)
         if "prompt" in self._touched:
-            prompt = data.setdefault("prompt", {})
-            self._put(prompt, "max_height", self.prompt_h.value() or None, None)
-            if self.prompt_w_auto.isChecked():
-                prompt["max_width"] = "auto"
-            else:
-                self._put(prompt, "max_width", self.prompt_w.value() or None, None)
-            if not prompt:
-                data.pop("prompt", None)
-        self.plugins.collect(data)
+            node = self._node(data, "prompt")
+            node["editor"] = self.prompt_editor.isChecked()
+            self._put(node, "paste", self.prompt_paste.currentData() or "", "")
+            node["image_preview"] = self.prompt_preview.isChecked()
+            self._put_node(data, "prompt", node)
+        if "session" in self._touched:
+            node = self._node(data, "session")
+            for key, widget in (("sidebar", self.sess_sidebar),
+                                ("submit_scroll", self.sess_submit),
+                                ("thinking", self.sess_thinking),
+                                ("grouping", self.sess_grouping),
+                                ("markdown", self.sess_markdown),
+                                ("new_location", self.sess_location),
+                                ("permissions", self.sess_perms)):
+                self._put(node, key, widget.currentData() or "", "")
+            for key, widget in (("scrollbar", self.sess_scrollbar),
+                                ("image_preview", self.sess_image), ("tps", self.sess_tps)):
+                node[key] = widget.isChecked()
+            self._put_node(data, "session", node)
+        if "tabs" in self._touched:
+            node = self._node(data, "tabs")
+            for key, widget in (("mode", self.tabs_mode), ("scope", self.tabs_scope),
+                                ("layout", self.tabs_layout),
+                                ("indicators", self.tabs_indicators)):
+                self._put(node, key, widget.currentData() or "", "")
+            node.pop("enabled", None)  # V1 boolean alias is not written
+            self._put_node(data, "tabs", node)
+        if "diffs" in self._touched:
+            node = self._node(data, "diffs")
+            for key, widget in (("source", self.diffs_source), ("wrap", self.diffs_wrap),
+                                ("view", self.diffs_view)):
+                self._put(node, key, widget.currentData() or "", "")
+            node["tree"] = self.diffs_tree.isChecked()
+            node["single"] = self.diffs_single.isChecked()
+            self._put_node(data, "diffs", node)
+        if "attention" in self._touched:
+            node = self._node(data, "attention")
+            node["notifications"] = self.att_notif.isChecked()
+            node["sound"] = self.att_sound.isChecked()
+            node["volume"] = self.att_volume.value()
+            self._put(node, "sound_pack", self.att_pack.value(), "")
+            self._put_node(data, "attention", node)
+        if "terminal" in self._touched:
+            node = self._node(data, "terminal")
+            node["title"] = self.term_title.isChecked()
+            self._put(node, "copy", self.term_copy.currentData() or "", "")
+            self._put_node(data, "terminal", node)
+        if "mini" in self._touched:
+            node = self._node(data, "mini")
+            self._collect_shows(node)
+            self._put(node, "work_spinner", self.mini_spinner.value(), "")
+            node["mono"] = self.mini_mono.isChecked()
+            node["replay"] = self.mini_replay.isChecked()
+            self._put(node, "replay_limit", self.mini_limit.value() or None, None)
+            self._put_node(data, "mini", node)
+        if "keybinds" in self._touched:
+            node = self._node(data, "keybinds")
+            self._put(node, "leader", self.leader_key.value(), "")
+            self._put_node(data, "keybinds", node)
+        if "leader" in self._touched:
+            node = self._node(data, "leader")
+            self._put(node, "timeout", self.leader_timeout.value() or None, None)
+            self._put_node(data, "leader", node)
+        if "debug" in self._touched:
+            node = self._node(data, "debug")
+            node["devtools"] = self.debug_devtools.isChecked()
+            node["timing"] = self.debug_timing.isChecked()
+            self._put(node, "turn_tokens", self.debug_tokens.currentData(), "")
+            self._put_node(data, "debug", node)
         self._touched.clear()
 
 
+# Backwards-compatible alias used by older callers/tests.
+TuiTab = CliTab

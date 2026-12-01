@@ -18,9 +18,9 @@ class CommandEditDialog(QDialog):
         form.addRow("Model", self.model_edit)
         self.variant_edit = QLineEdit(cfg.get("variant", ""))
         form.addRow("Variant", self.variant_edit)
-        self.subtask = QCheckBox("Run as subtask")
-        self.subtask.setChecked(bool(cfg.get("subtask", False)))
-        form.addRow("Subtask", self.subtask)
+        self.subtask = QCheckBox("Run as subagent (background)")
+        self.subtask.setChecked(bool(cfg.get("subagent", cfg.get("subtask", False))))
+        form.addRow("Subagent", self.subtask)
         self.template_edit = QPlainTextEdit(cfg.get("template", "") or "")
         self.template_edit.setMaximumHeight(150)
         form.addRow("Template", self.template_edit)
@@ -30,13 +30,16 @@ class CommandEditDialog(QDialog):
         form.addRow(bb)
 
     def values(self) -> dict:
+        model = self.model_edit.text().strip()
+        variant = self.variant_edit.text().strip().lstrip("#")
+        if model and variant and "#" not in model:
+            model = f"{model}#{variant}"
         return {
             "name": self.name_edit.text().strip(),
             "description": self.desc_edit.text(),
             "agent": self.agent_edit.text().strip(),
-            "model": self.model_edit.text().strip(),
-            "variant": self.variant_edit.text().strip(),
-            "subtask": self.subtask.isChecked(),
+            "model": model,
+            "subagent": self.subtask.isChecked(),
             "template": self.template_edit.toPlainText(),
         }
 
@@ -68,7 +71,12 @@ class CommandsTab(QWidget):
         lay.addWidget(self.status)
 
     def _commands(self):
-        return self.app.cfg.data.get("command", {}) if self.app.cfg else {}
+        if not self.app.cfg:
+            return {}
+        data = self.app.cfg.data
+        current = data.get("commands")
+        return current if isinstance(current, dict) else (
+            data.get("command", {}) if isinstance(data.get("command"), dict) else {})
 
     def refresh(self):
         self._update_table(self._commands())
@@ -124,7 +132,7 @@ class CommandsTab(QWidget):
                 "Use Edit to change it.")
             return
         self.app.snapshot_state()
-        commands = self.app.cfg.data.setdefault("command", {})
+        commands = self.app.cfg.data.setdefault("commands", {})
         commands[name] = {k: val for k, val in v.items() if val not in (None, "")}
         self.app.mark_dirty()
         self.refresh()
@@ -147,7 +155,7 @@ class CommandsTab(QWidget):
                 self, "Command", f"A command named '{newname}' already exists.")
             return
         self.app.snapshot_state()
-        commands = self.app.cfg.data.setdefault("command", {})
+        commands = self.app.cfg.data.setdefault("commands", {})
         merged = {k: val for k, val in v.items() if val not in (None, "")}
         if newname != name:
             commands.pop(name, None)
@@ -161,10 +169,10 @@ class CommandsTab(QWidget):
             if not name:
                 return
         self.app.snapshot_state()
-        commands = self.app.cfg.data.setdefault("command", {})
+        commands = self.app.cfg.data.setdefault("commands", {})
         commands.pop(name, None)
         if not commands:
-            self.app.cfg.data.pop("command", None)
+            self.app.cfg.data.pop("commands", None)
         self.app.mark_dirty()
         self.refresh()
 

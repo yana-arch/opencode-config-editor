@@ -94,8 +94,11 @@ APP_NAME = "opencode-config-editor"
 APP_VERSION = "4.4.1"
 USER_CONFIG_DIR = Path.home() / ".config" / APP_NAME
 SCHEMA_URL = "https://opencode.ai/config.json"
+CLI_SCHEMA_URL = "https://opencode.ai/v2/cli.json"
+# Legacy aliases kept so older callers/tests importing them still work.
 TUI_SCHEMA_URL = "https://opencode.ai/tui.json"
 SCHEMA_CACHE = USER_CONFIG_DIR / "config-schema.json"
+CLI_SCHEMA_CACHE = USER_CONFIG_DIR / "cli-schema.json"
 TUI_SCHEMA_CACHE = USER_CONFIG_DIR / "tui-schema.json"
 PLUGIN_STATE_CACHE = USER_CONFIG_DIR / "plugin-state.json"
 # Soft-deleted providers (opencode + openclaude), kept OUT of the agent config:
@@ -119,10 +122,25 @@ OPENCODE_KEYS = {
     "tool_output", "compaction", "experimental",
 }
 
-TUI_KEYS = {
-    "$schema", "theme", "keybinds", "plugin", "plugin_enabled",
-    "leader_timeout", "attention", "prompt", "scroll_speed",
-    "scroll_acceleration", "diff_style", "cursor", "mouse",
+# Native V2 opencode.json keys (V1 keys remain accepted by OpenCode but are
+# surfaced as migration hints by core.format_v2.legacy_findings).
+OPENCODE_V2_KEYS = OPENCODE_KEYS | {
+    "update", "policies", "permissions", "agents", "commands", "providers",
+    "plugins", "snapshots", "media", "references", "timezone", "automations",
+    "websearch", "warming", "worktree",
+}
+
+# Native V2 cli.json keys (19 groups published in https://opencode.ai/v2/cli.json).
+CLI_KEYS = {
+    "$schema", "theme", "keybinds", "plugins", "leader", "scroll", "attention",
+    "diffs", "terminal", "prompt", "session", "tabs", "mini", "debug",
+    "experimental", "animations", "highlights", "mouse", "cursor",
+}
+
+# Kept for backward compatibility with code/tests that still use the V1 name.
+TUI_KEYS = CLI_KEYS | {
+    "plugin", "plugin_enabled", "leader_timeout", "scroll_speed",
+    "scroll_acceleration", "diff_style",
 }
 
 # Model fields that can be bulk-edited

@@ -12,6 +12,24 @@ def _mcp_matches(cfg, text: str) -> bool:
         return any(text in str(c).lower() for c in cfg["command"])
     return False
 
+
+def _v2_server(entry):
+    """Normalize an imported/template server entry to the V2 shape."""
+    if not isinstance(entry, dict):
+        return entry
+    server = dict(entry)
+    if "enabled" in server:
+        server["disabled"] = not server.pop("enabled")
+    timeout = server.get("timeout")
+    if isinstance(timeout, int) and not isinstance(timeout, bool):
+        server["timeout"] = {"catalog": timeout, "execution": timeout}
+    for v1, v2 in (("clientId", "client_id"), ("clientSecret", "client_secret"),
+                   ("callbackPort", "callback_port"), ("redirectUri", "redirect_uri")):
+        if v1 in server:
+            server[v2] = server.pop(v1)
+    return server
+
+
 class MCPHeadersDialog(QDialog):
     """Edit the `headers` map (name -> value) of a remote MCP server.
 
@@ -136,6 +154,38 @@ class McpTab(QWidget):
         self.status_label = QLabel()
         layout.addWidget(self.status_label)
 
+    def _servers(self) -> dict:
+        """Server map: V2 ``mcp.servers`` or a V1 flat map (read-only)."""
+        if not self.app.cfg:
+            return {}
+        current = self.app.cfg.data.get("mcp")
+        if not isinstance(current, dict):
+            return {}
+        servers = current.get("servers")
+        return servers if isinstance(servers, dict) else current
+
+    def _writable_servers(self) -> dict:
+        """Ensure and return the native V2 ``mcp.servers`` map."""
+        if not self.app.cfg:
+            return {}
+        data = self.app.cfg.data
+        current = data.get("mcp")
+        if not isinstance(current, dict):
+            current = data["mcp"] = {}
+        servers = current.get("servers")
+        if not isinstance(servers, dict):
+            # Migrate a V1 flat map on first write; V2 nests every server.
+            # Non-object entries are not servers, but are preserved verbatim so
+            # a save cannot silently drop data owned by another layer.
+            servers = {k: v for k, v in current.items()
+                       if isinstance(v, dict) and k != "servers"}
+            leftovers = {k: v for k, v in current.items()
+                         if not isinstance(v, dict) and k != "servers"}
+            current.clear()
+            current.update(leftovers)
+            current["servers"] = servers
+        return servers
+
     def _filter_servers(self, text: str):
         """Filter servers by search text"""
         if not text:
@@ -143,7 +193,7 @@ class McpTab(QWidget):
             return
 
         text = text.lower()
-        mcp = self.app.cfg.data.get("mcp", {}) if self.app.cfg else {}
+        mcp = self._servers() if self.app.cfg else {}
         filtered = {
             name: cfg for name, cfg in mcp.items()
             if text in name.lower() or _mcp_matches(cfg, text)
@@ -154,7 +204,7 @@ class McpTab(QWidget):
     def _update_table(self, servers: Optional[dict] = None):
         """Update table with servers"""
         if servers is None:
-            servers = self.app.cfg.data.get("mcp", {}) if self.app.cfg else {}
+            servers = self._servers() if self.app.cfg else {}
 
         self.table.setRowCount(len(servers))
         self.cbs = {}
@@ -165,7 +215,7 @@ class McpTab(QWidget):
 
             # Enabled checkbox
             enabled_check = QCheckBox()
-            enabled_check.setChecked(bool(cfg.get("enabled", True)))
+            enabled_check.setChecked(not bool(cfg.get("disabled", False)))
             enabled_check.stateChanged.connect(lambda _, n=name: self._toggle_enabled(n))
             self.table.setCellWidget(row, 0, enabled_check)
             self.cbs[name] = enabled_check
@@ -218,7 +268,7 @@ class McpTab(QWidget):
 
     def _visible_names(self) -> dict:
         """{name: cfg} for the rows currently shown in the table."""
-        mcp = (self.app.cfg.data.get("mcp", {}) if self.app.cfg else {})
+        mcp = (self._servers() if self.app.cfg else {})
         return {
             name: mcp[name] for name in
             (self.table.item(r, 1).text() for r in range(self.table.rowCount()))
@@ -236,7 +286,7 @@ class McpTab(QWidget):
             return
 
         name = name.strip()
-        mcp = self.app.cfg.data.setdefault("mcp", {})
+        mcp = self._writable_servers()
 
         if name in mcp:
             QMessageBox.warning(self, "Error", f"Server '{name}' already exists")
@@ -245,7 +295,6 @@ class McpTab(QWidget):
         mcp[name] = {
             "type": "remote",
             "url": "https://",
-            "enabled": True
         }
         self.app.mark_dirty()
         self.refresh()
@@ -260,7 +309,7 @@ class McpTab(QWidget):
                 return
             name = selected[0].text()
 
-        mcp = self.app.cfg.data.get("mcp", {})
+        mcp = self._servers()
         if name not in mcp:
             QMessageBox.warning(self, "Error", f"Server '{name}' not found")
             return
@@ -296,7 +345,7 @@ class McpTab(QWidget):
                 return
             name = selected[0].text()
 
-        mcp = self.app.cfg.data.get("mcp", {})
+        mcp = self._servers()
         cfg = mcp.get(name)
         if not isinstance(cfg, dict):
             QMessageBox.warning(self, "Error", f"Server '{name}' not found")
@@ -337,14 +386,14 @@ class McpTab(QWidget):
             if not _confirm(self, "Remove Servers", f"Remove {len(names)} selected servers?"):
                 return
 
-            mcp = self.app.cfg.data.get("mcp", {})
+            mcp = self._servers()
             for name in names:
                 mcp.pop(name, None)
         else:
             if not _confirm(self, "Remove Server", f"Remove server '{name}'?"):
                 return
 
-            self.app.cfg.data.get("mcp", {}).pop(name, None)
+            self._servers().pop(name, None)
 
         self.app.mark_dirty()
         self.refresh()
@@ -368,7 +417,7 @@ class McpTab(QWidget):
             QMessageBox.warning(self, "Import Error", str(e))
             return
 
-        mcp = self.app.cfg.data.setdefault("mcp", {})
+        mcp = self._writable_servers()
         added = 0
         updated = 0
 
@@ -378,10 +427,10 @@ class McpTab(QWidget):
                     self, "Server Exists",
                     f"Server '{name}' already exists. Overwrite?"
                 ):
-                    mcp[name] = cfg
+                    mcp[name] = _v2_server(cfg)
                     updated += 1
             else:
-                mcp[name] = cfg
+                mcp[name] = _v2_server(cfg)
                 added += 1
 
         self.app.mark_dirty()
@@ -400,7 +449,7 @@ class McpTab(QWidget):
         if not path:
             return
 
-        mcp = self.app.cfg.data.get("mcp", {})
+        mcp = self._servers()
         if not mcp:
             QMessageBox.information(self, "Export", "No MCP servers to export")
             return
@@ -415,11 +464,12 @@ class McpTab(QWidget):
     def _set_all_enabled(self, enabled: bool):
         """Enable/disable every dict entry (non-dict entries are left alone)"""
         self.app.snapshot_state()
-        mcp = self.app.cfg.data.get("mcp", {})
+        mcp = self._writable_servers()
         changed = False
         for name in mcp:
             if isinstance(mcp[name], dict):
-                mcp[name]["enabled"] = enabled
+                mcp[name]["disabled"] = not enabled
+                mcp[name].pop("enabled", None)
                 changed = True
         if changed:
             self.app.mark_dirty()
@@ -427,11 +477,12 @@ class McpTab(QWidget):
 
     def _toggle_enabled(self, name: str):
         """Toggle enabled state for server"""
-        mcp = self.app.cfg.data.get("mcp", {})
+        mcp = self._writable_servers()
         cfg = mcp.get(name)
         if isinstance(cfg, dict) and name in self.cbs:
             self.app.snapshot_state()
-            cfg["enabled"] = self.cbs[name].isChecked()
+            cfg["disabled"] = not self.cbs[name].isChecked()
+            cfg.pop("enabled", None)
             self.app.mark_dirty()
 
 
@@ -443,12 +494,12 @@ class McpTab(QWidget):
             cfg = dlg.result_server_config
             if not key or not cfg:
                 return
-            mcp = self.app.cfg.data.setdefault("mcp", {})
+            mcp = self._writable_servers()
             if key in mcp:
                 if not _confirm(self, "Overwrite Server", f"Server '{key}' already exists. Overwrite?"):
                     return
             self.app.snapshot_state()
-            mcp[key] = cfg
+            mcp[key] = _v2_server(cfg)
             self.app.mark_dirty()
             self.refresh()
             QMessageBox.information(self, "Installed", f"MCP server '{key}' installed successfully.")
@@ -460,7 +511,7 @@ class McpTab(QWidget):
         an edit. Remote entries take the cell text as their url; local entries
         are re-split with shlex so what was displayed round-trips.
         """
-        mcp = self.app.cfg.data.get("mcp", {})
+        mcp = self._servers()
         changed = False
         for r in range(self.table.rowCount()):
             name_item = self.table.item(r, 1)

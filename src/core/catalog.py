@@ -472,11 +472,11 @@ def _merge_model_spec(existing, catalog_spec: dict, overwrite: bool) -> dict:
 SPEC_ALIASES = {
     "context": ["limit.context", "context_window", "max_input_tokens", "context_length"],
     "output": ["limit.output", "max_output_tokens", "output_tokens", "max_tokens"],
-    "modalities": ["modalities", "input_modalities", "supported_media"],
+    "modalities": ["capabilities", "modalities", "input_modalities", "supported_media"],
     "cost_in": ["cost.input", "cost_in", "input_cost"],
     "cost_out": ["cost.output", "cost_out", "output_cost"],
-    "cost_cache_read": ["cost.cache_read", "cache_read"],
-    "cost_cache_write": ["cost.cache_write", "cache_write"],
+    "cost_cache_read": ["cost.cache.read", "cost.cache_read", "cache_read"],
+    "cost_cache_write": ["cost.cache.write", "cost.cache_write", "cache_write"],
 }
 
 
@@ -571,9 +571,11 @@ class ModelFormat:
 
         mods = _parse_modalities(spec)
 
-        attachment = _as_bool(spec.get("attachment"))
-        reasoning = _as_bool(spec.get("reasoning"))
-        tools = _as_bool(spec.get("tool_call") or spec.get("tools"))
+        caps = spec.get("capabilities") if isinstance(spec.get("capabilities"), dict) else {}
+        attachment = _as_bool(spec.get("attachment")) or (
+            "image" in (caps.get("input") or []))
+        reasoning = _as_bool(spec.get("reasoning")) or _as_bool(caps.get("reasoning"))
+        tools = _as_bool(spec.get("tool_call") or spec.get("tools") or caps.get("tools"))
         temperature = _as_bool(spec.get("temperature"))
 
         cost_in = _first_value(spec, SPEC_ALIASES["cost_in"])
@@ -729,25 +731,27 @@ def build_spec_from_format(fmt: ModelFormat, model_id: Optional[str] = None) -> 
         cost["input"] = fmt.cost_in
     if fmt.cost_out is not None:
         cost["output"] = fmt.cost_out
-    if fmt.cost_cache_read is not None:
-        cost["cache_read"] = fmt.cost_cache_read
-    if fmt.cost_cache_write is not None:
-        cost["cache_write"] = fmt.cost_cache_write
+    # V2 nests cache costs under `cache` and modalities under `capabilities`.
+    if fmt.cost_cache_read is not None or fmt.cost_cache_write is not None:
+        cache = {}
+        if fmt.cost_cache_read is not None:
+            cache["read"] = fmt.cost_cache_read
+        if fmt.cost_cache_write is not None:
+            cache["write"] = fmt.cost_cache_write
+        cost["cache"] = cache
     if cost:
         spec["cost"] = cost
 
     if not fmt.modalities.inferred:
-        spec["modalities"] = {
+        spec.setdefault("capabilities", {}).update({
             "input": list(fmt.modalities.input_mods),
             "output": list(fmt.modalities.output_mods),
-        }
+        })
 
-    if fmt.attachment:
-        spec["attachment"] = True
     if fmt.reasoning:
-        spec["reasoning"] = True
+        spec.setdefault("capabilities", {})["reasoning"] = True
     if fmt.tools:
-        spec["tool_call"] = True
+        spec.setdefault("capabilities", {})["tools"] = True
     if fmt.temperature:
         spec["temperature"] = True
     return spec

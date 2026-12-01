@@ -114,7 +114,8 @@ def apply_fetched_provider(providers, key, selected, base_url="", api_key="",
     """
     prov = providers.get(key)
     if not isinstance(prov, dict):
-        prov = {"npm": npm, "name": key, "models": {}}
+        package = ("aisdk:" + npm) if npm.startswith("@ai-sdk/") else npm
+        prov = {"package": package, "name": key, "models": {}}
         providers[key] = prov
     if not isinstance(prov.get("models"), dict):
         prov["models"] = {}
@@ -124,7 +125,10 @@ def apply_fetched_provider(providers, key, selected, base_url="", api_key="",
             kept.append(mid)
         else:
             added.append(mid)
-        prov["models"].setdefault(mid, dict(spec))
+        item = dict(spec)
+        if "id" in item:
+            item["modelID"] = item.pop("id")
+        prov["models"].setdefault(mid, item)
     removed = []
     if remove_missing:
         for mid in sorted(prov["models"]):
@@ -132,10 +136,11 @@ def apply_fetched_provider(providers, key, selected, base_url="", api_key="",
                 del prov["models"][mid]
                 removed.append(mid)
     if base_url or (save_api_key and api_key):
-        opts = prov.get("options")
+        opts = prov.get("settings")
         if not isinstance(opts, dict):
-            opts = {}
-            prov["options"] = opts
+            opts = dict(prov.get("options")) if isinstance(prov.get("options"), dict) else {}
+            prov["settings"] = opts
+            prov.pop("options", None)
         if base_url:
             opts["baseURL"] = base_url
         if save_api_key and api_key:

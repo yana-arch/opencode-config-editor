@@ -78,7 +78,7 @@ def test_adapter_drives_main_window_tabs(qapp, tmp_path, monkeypatch):
     win = app.MainWindow(tmp_path)
     assert win.adapter is app.OPENCODE_ADAPTER
     # all 10 opencode tabs built via the adapter factory
-    assert win.tabs.count() == 10
+    assert win.tabs.count() == 11
     assert hasattr(win, "tab_providers") and hasattr(win, "_oc_tabs")
-    assert len(win._oc_tabs) == 8
+    assert len(win._oc_tabs) == 9
     win.close()

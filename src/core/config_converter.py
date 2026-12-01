@@ -10,6 +10,15 @@ def detect_config_format(data: dict) -> str:
     if data.get("format") == "omp/v1" or ("$schema" in data and "omp" in str(data["$schema"])):
         return "omp"
 
+    # Native V2 markers must win over overlapping OpenClaude settings keys
+    # (both formats use `permissions` and `model`).
+    if is_native_cli(data):
+        return "cli_v2"
+    if is_native_v2(data):
+        return "opencode_v2"
+    if "$schema" in data and "cli.json" in str(data["$schema"]):
+        return "cli_v2"
+
     # opencode.json (and tui.json) markers win over the OpenClaude settings keys,
     # which overlap (env, model, ...) with other formats.
     if "provider" in data or "tui" in data or "plugin" in data or "mcp" in data:
@@ -372,3 +381,17 @@ def extract_external_mcp_servers(raw_data: dict) -> dict:
         if isinstance(v, dict) and ("command" in v or "url" in v or "type" in v):
             likely_mcp[k] = v
     return likely_mcp
+
+
+# ---------------------------------------------------------------------------
+# OpenCode V1 -> native V2 conversion
+# ---------------------------------------------------------------------------
+
+def opencode_to_v2(data: dict):
+    """Convert a V1 opencode.json object to native V2; returns (data, notes)."""
+    return convert_opencode_v1_to_v2(data)
+
+
+def tui_to_cli(data: dict):
+    """Convert a V1 tui.json object to native V2 cli.json; returns (data, notes)."""
+    return convert_tui_to_cli(data)

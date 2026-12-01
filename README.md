@@ -25,6 +25,13 @@ Việc quản lý file cấu hình cho các coding agent hiện đại thường
 
 **OpenCode Config Editor** giải quyết triệt để các vấn đề trên thông qua giao diện đồ họa PySide6 hiện đại, cơ chế xác thực schema hai chiều, che giấu secret bảo mật, tự động fetch model từ API và lưu trữ an toàn chống hỏng file.
 
+### 🆕 Hỗ trợ OpenCode V2 (native)
+
+- **Cấu hình server/project (`opencode.json(c)`)**: editor ghi cấu trúc V2 — `permissions[]` + `policies[]`, `agents`, `commands`, `providers` (`package`/`settings`/`modelID`), `mcp.servers` (`disabled`, `timeout.{catalog,execution}`), `snapshots`, `media`, `update`, `experimental.subagent_depth`, `skills` dạng mảng, compaction `keep.tokens`/`buffer`, cùng các nhóm mới `references`, `websearch`, `warming`, `worktree`, `timezone`, `automations`.
+- **Cấu hình terminal client**: tab **CLI / TUI** đọc/ghi `~/.config/opencode/cli.json` (19 nhóm: `theme`, `keybinds`, `session`, `tabs`, `diffs`, `mini`, `terminal`, `attention`, `debug`…). File `tui.json` V1 chỉ là nguồn migrate một lần: editor đọc và chuyển vào bộ nhớ, **không ghi đè** file cũ. Không có `cli.json` theo project (V2 chỉ dùng file global).
+- **V1 vẫn đọc được**: các key V1 được hiển thị dạng chỉ đọc kèm gợi ý. Dùng **Tools → Universal Config Converter** với đích *OpenCode V2 Native* / *OpenCode V2 CLI* để chuyển đổi có preview và ghi chú từng field.
+- Validation dùng 2 schema chính thức (draft 2020-12) và cảnh báo riêng cho field V1 bị V2 bỏ qua (`logLevel`, `server`, `compaction.tail_turns`…). Plugin V1 **không chạy** trên V2 dù đã đổi tên key — editor chỉ chuyển cấu hình, không port code plugin.
+
 ---
 
 ## 🏗️ Kiến Trúc Luồng Hoạt Động

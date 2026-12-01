@@ -72,7 +72,7 @@ def _answer(monkeypatch, answer):
 # --- F3: the Tools-menu hub asks before replacing an existing server ---------
 
 def test_menu_mcp_hub_prompts_before_overwriting(win, monkeypatch, quiet):
-    win.cfg_oc.data = {"mcp": {"github": {"type": "local", "command": ["docker"]}}}
+    win.cfg_oc.data = {"mcp": {"servers": {"github": {"type": "local", "command": ["docker"]}}}}
     win.refresh_tabs()
     _hub(monkeypatch, "github", {"type": "local", "command": ["npx", "new"]})
     asked = []
@@ -85,7 +85,7 @@ def test_menu_mcp_hub_prompts_before_overwriting(win, monkeypatch, quiet):
 
     assert asked, "the hub must ask before replacing an existing server"
     assert ("Overwrite Server", "Server 'github' already exists. Overwrite?") == asked[0]
-    assert win.cfg_oc.data["mcp"]["github"] == {"type": "local", "command": ["docker"]}
+    assert win.cfg_oc.data["mcp"]["servers"]["github"] == {"type": "local", "command": ["docker"]}
 
 
 
@@ -97,11 +97,11 @@ def test_menu_mcp_hub_accept_installs_and_undo_restores(win, monkeypatch, quiet)
     _answer(monkeypatch, True)
 
     win._show_mcp_hub()
-    assert win.cfg_oc.data["mcp"]["github"] == {"type": "local", "command": ["npx", "new"]}
+    assert win.cfg_oc.data["mcp"]["servers"]["github"] == {"type": "local", "command": ["npx", "new"]}
 
     win.tabs.setCurrentIndex(0)          # never the tui tab: undo hits opencode
     win._undo()
-    assert win.cfg_oc.data["mcp"]["github"] == {"type": "local", "command": ["docker"]}
+    assert win.cfg_oc.data["mcp"]["servers"]["github"] == {"type": "local", "command": ["docker"]}
 
 
 # --- F4: the same menu entry installs into the openclaude MCP tab -----------
@@ -188,7 +188,7 @@ def test_raw_only_key_survives_collect(win):
 
     assert data["customRawKey"] == {"deep": [9]}
     assert data["provider"]["acme"]["options"]["apiKey"] == "sk-A"
-    assert data["plugin"] == ["p1"]
+    assert data["plugins"] == ["p1"]
 
 
 def test_raw_edit_then_form_edit_both_survive(win):
@@ -352,9 +352,9 @@ def test_fetch_new_provider_stores_no_base_url_for_catalog_format(win, monkeypat
 
     win.tab_providers._fetch_new_provider()
 
-    prov = win.cfg_oc.data["provider"]["newprov"]
-    assert prov["models"] == {"m1": {"id": "m1"}}
-    assert not prov.get("options", {}).get("baseURL")
+    prov = win.cfg_oc.data["providers"]["newprov"]
+    assert prov["models"] == {"m1": {"modelID": "m1"}}
+    assert not prov.get("settings", {}).get("baseURL")
 
 
 def test_fetch_new_provider_keeps_base_url_for_api_format(win, monkeypatch, quiet):
@@ -364,5 +364,5 @@ def test_fetch_new_provider_keeps_base_url_for_api_format(win, monkeypatch, quie
 
     win.tab_providers._fetch_new_provider()
 
-    prov = win.cfg_oc.data["provider"]["newprov"]
-    assert prov["options"]["baseURL"] == "https://api.example.com/v1"
+    prov = win.cfg_oc.data["providers"]["newprov"]
+    assert prov["settings"]["baseURL"] == "https://api.example.com/v1"

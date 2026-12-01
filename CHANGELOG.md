@@ -14,6 +14,14 @@ và dự án tuân theo [Semantic Versioning](https://semver.org/lang/vi/).
 ## [Unreleased]
 
 ### Added
+- **OpenCode V2 (native)**: các tab OpenCode giờ ghi schema V2 — `permissions[]`/`policies[]`, `agents`, `commands`, `providers.package`/`settings`/`modelID`, `mcp.servers` với `disabled` và `timeout.{catalog,execution}`, `snapshots`, `media`, `update`, `experimental.subagent_depth`, `skills` mảng, compaction `keep.tokens`/`buffer`, và các nhóm mới `references`, `websearch`, `warming`, `worktree`, `timezone`, `automations`. File V1 vẫn đọc được và hiển thị dạng chỉ đọc.
+- **cli.json**: tab *CLI / TUI* đọc/ghi `~/.config/opencode/cli.json` (19 nhóm). `tui.json` V1 được migrate một lần vào bộ nhớ, không bao giờ ghi đè; không có file CLI theo project.
+- **Converter V2**: Tools → Universal Config Converter có thêm đích *OpenCode V2 Native* và *OpenCode V2 CLI*, kèm preview và ghi chú các field được đổi/bỏ qua.
+- **Format helpers**: `src/core/format_v2.py` chứa các hàm convert thuần (V1→V2) dùng chung cho editor, migration khi mở file và converter.
+- **Provider Settings dialog**: nút *Settings...* trong tab Providers mở form nhập liệu thay vì ô JSON thô — Base URL, API key (che/j reveal bằng nút 👁), Enterprise URL, 3 timeout (unset / false / giá trị ms), vùng JSON cho key tuỳ biến; vẫn hỗ trợ Load from file / Paste from clipboard.
+
+### Changed
+- Validator dùng đúng 2 schema draft 2020-12 (`config.json`, `v2/cli.json`) và cảnh báo riêng cho field V1 bị V2 ignore; raw JSON vẫn được giữ nguyên khi không thuộc tab nào.
 - **Xoá mềm provider (opencode + openclaude)**: *Remove* chuyển provider sang file riêng của
   editor `~/.config/opencode-config-editor/deleted-providers.json` (quyền 0600 vì chứa API key)
   thay vì đánh dấu trong file cấu hình của agent (opencode lặng lẽ bỏ qua key lạ nên provider

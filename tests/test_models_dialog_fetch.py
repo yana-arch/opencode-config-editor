@@ -94,9 +94,9 @@ def fetch(monkeypatch, qapp):
             app.QDialog.Accepted if accept_fetch else app.QDialog.Rejected)
         if url is not None:
             StubFetchDialog.url = url
-        live = provider or {"p": {"npm": "@ai-sdk/openai-compatible",
+        live = provider or {"p": {"package": "aisdk:@ai-sdk/openai-compatible",
                                  "models": {"m1": {}, "m2": {}},
-                                 "options": {"baseURL": "https://old/v1"}}}
+                                 "settings": {"baseURL": "https://old/v1"}}}
         key = next(iter(live))
         fake = FakeApp(live)
         parent = app.QWidget()
@@ -117,7 +117,7 @@ def test_cancelled_fetch_leaves_live_provider_untouched(fetch):
     dlg, live, fake = fetch(accept_fetch=False)
     dlg._fetch_from_api()
     assert sorted(live["p"]["models"]) == ["m1", "m2"]
-    assert live["p"]["options"] == {"baseURL": "https://old/v1"}
+    assert live["p"]["settings"] == {"baseURL": "https://old/v1"}
     assert fake.dirty is False
 
 
@@ -126,10 +126,10 @@ def test_accepted_fetch_then_cancel_leaves_live_provider_untouched(fetch):
     dlg._fetch_from_api()
     # Still untouched before the Models dialog is accepted.
     assert sorted(live["p"]["models"]) == ["m1", "m2"]
-    assert live["p"]["options"] == {"baseURL": "https://old/v1"}
+    assert live["p"]["settings"] == {"baseURL": "https://old/v1"}
     dlg.reject()
     assert sorted(live["p"]["models"]) == ["m1", "m2"]
-    assert live["p"]["options"] == {"baseURL": "https://old/v1"}
+    assert live["p"]["settings"] == {"baseURL": "https://old/v1"}
     assert fake.dirty is False
 
 
@@ -137,8 +137,8 @@ def test_accepted_fetch_then_accept_commits_options(fetch):
     dlg, live, fake = fetch(accept_fetch=True)
     dlg._fetch_from_api()
     dlg.accept()
-    assert live["p"]["options"]["baseURL"] == "https://other.example/v1"
-    assert live["p"]["options"]["apiKey"] == "new-key"
+    assert live["p"]["settings"]["baseURL"] == "https://other.example/v1"
+    assert live["p"]["settings"]["apiKey"] == "new-key"
 
 
 def test_fetch_shows_new_models_in_the_working_copy(fetch):
@@ -153,20 +153,20 @@ def test_fetch_shows_new_models_in_the_working_copy(fetch):
 
 @pytest.mark.parametrize("adapter", ["models_dev", "generic"])
 def test_list_format_never_writes_baseurl(fetch, adapter):
-    provider = {"q": {"models": {}, "options": {"baseURL": "https://keep/v1"}}}
+    provider = {"q": {"models": {}, "settings": {"baseURL": "https://keep/v1"}}}
     dlg, live, fake = fetch(adapter=adapter, accept_fetch=True, provider=provider)
     dlg._fetch_from_api()
     dlg.accept()
-    assert live["q"]["options"]["baseURL"] == "https://keep/v1"
+    assert live["q"]["settings"]["baseURL"] == "https://keep/v1"
 
 
 def test_sdk_format_persists_the_api_base(fetch):
-    provider = {"q": {"models": {}, "options": {"baseURL": "https://keep/v1"}}}
+    provider = {"q": {"models": {}, "settings": {"baseURL": "https://keep/v1"}}}
     dlg, live, fake = fetch(adapter="anthropic", accept_fetch=True, provider=provider,
                             url="https://api.anthropic.com/v1")
     dlg._fetch_from_api()
     dlg.accept()
-    assert live["q"]["options"]["baseURL"] == "https://api.anthropic.com/v1"
+    assert live["q"]["settings"]["baseURL"] == "https://api.anthropic.com/v1"
 
 
 # ---------------------------------------------------------------------------

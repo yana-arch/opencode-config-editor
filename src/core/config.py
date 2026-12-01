@@ -204,19 +204,23 @@ class ConfigFile:
             ("Global opencode.json", home / ".config" / "opencode" / "opencode.json", "opencode"),
             ("Project opencode.json", (proj_dir / "opencode.json") if (proj_dir / "opencode.json").exists()
              else (cwd / "opencode.json"), "opencode"),
-            ("Global tui.json", home / ".config" / "opencode" / "tui.json", "tui"),
-            ("Project tui.json", (proj_dir / "tui.json") if (proj_dir / "tui.json").exists()
-             else (cwd / "tui.json"), "tui"),
+            # V2 client settings are global-only; project-local tui.json is not migrated.
+            ("Global cli.json (V2)", home / ".config" / "opencode" / "cli.json", "tui"),
+            ("Legacy global tui.json (read-only)", home / ".config" / "opencode" / "tui.json", "tui"),
         ]
         return [(label, p, kind) for label, p, kind in candidates]
 
     @staticmethod
     def kind_for(path: Path) -> str:
-        """Determine config kind from path"""
+        """Determine config kind from path.
+
+        V2 renamed the terminal client file to cli.json; the internal kind stays
+        ``tui`` so undo/dirty/raw plumbing remains backwards compatible.
+        """
         name = path.name.lower()
-        if name == "opencode.json":
+        if name in ("opencode.json", "opencode.jsonc"):
             return "opencode"
-        if name == "tui.json":
+        if name in ("cli.json", "tui.json", "tui.jsonc"):
             return "tui"
         return "generic"
 
@@ -285,7 +289,7 @@ class ConfigFile:
     def _prune_provider_trash(self, data: dict):
         """Drop trash entries for providers present in the just-saved file
         (restored, or re-added). Best-effort: never changes the save result."""
-        present = section(data, "provider").keys()
+        present = set(section(data, "providers")) | set(section(data, "provider"))
         if not present:
             return
         try:
@@ -313,9 +317,14 @@ class Validator:
         self.last_fetch_attempt = {}  # kind -> timestamp of last fetch attempt
 
     def _schema_source(self, kind: str) -> Tuple[str, Path]:
-        """Return (url, cache_path) for the given config kind."""
-        if kind == "tui":
-            return TUI_SCHEMA_URL, TUI_SCHEMA_CACHE
+        """Return (url, cache_path) for the given config kind.
+
+        OpenCode V2 publishes two schemas: opencode.json (server/project) and
+        cli.json (terminal client).  Both draft 2020-12; the legacy V1 tui.json
+        URL is kept as a kind alias for older callers.
+        """
+        if kind in ("tui", "cli"):
+            return CLI_SCHEMA_URL, CLI_SCHEMA_CACHE
         return SCHEMA_URL, SCHEMA_CACHE
 
     def _load_schema(self, kind: str = "opencode") -> Optional[dict]:
@@ -410,17 +419,24 @@ class Validator:
             return False, ["Root must be a JSON object."], []
 
         if known_keys is None:
-            known_keys = OPENCODE_KEYS if kind in ("opencode", "generic") else TUI_KEYS
+            known_keys = (CLI_KEYS if kind in ("tui", "cli")
+                          else OPENCODE_V2_KEYS if kind in ("opencode", "generic")
+                          else OPENCODE_KEYS)
         hard_ok, hard = self._basic_checks(data, known_keys)
         if not hard_ok:
             return False, hard, []
 
         warnings: List[str] = []
+        findings_kind = "cli" if kind in ("tui", "cli") else "opencode"
+        for key, message in legacy_findings(data, findings_kind):
+            warnings.append(f"V1 field '{key}': {message}")
         if HAVE_JSONSCHEMA:
             schema = self._load_schema(kind)
             if schema is not None:
                 try:
-                    for e in jsonschema.Draft7Validator(schema).iter_errors(data):
+                    validator_cls = getattr(jsonschema, "Draft202012Validator",
+                                            jsonschema.Draft7Validator)
+                    for e in validator_cls(schema).iter_errors(data):
                         warnings.append(f"schema: {e.message} (path: {_path_of(e)})")
                 except Exception as ex:
                     warnings.append(f"schema error: {ex}")

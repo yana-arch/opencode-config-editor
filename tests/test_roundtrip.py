@@ -14,9 +14,7 @@ pytestmark = pytest.mark.skipif(not HAS_QT, reason="PySide6 not available - GUI 
 OPENCODE_FIXTURE = {
     "$schema": "https://opencode.ai/config.json",
     "model": "anthropic/claude-sonnet-4",
-    "small_model": "anthropic/claude-haiku",
-    "theme": "opencode",
-    "provider": {
+    "providers": {
         "openai": {
             "models": {
                 "gpt-4o": {"name": "GPT-4o", "limit": {"context": 128000, "output": 16384}},
@@ -24,21 +22,24 @@ OPENCODE_FIXTURE = {
         },
     },
     "mcp": {
-        "my-server": {"type": "local", "command": ["node", "server.js"]},
+        "servers": {"my-server": {"type": "local", "command": ["node", "server.js"]}},
     },
-    "agent": {
-        "build": {"model": "anthropic/claude-sonnet-4", "prompt": "You build."},
+    "agents": {
+        "build": {"model": "anthropic/claude-sonnet-4", "system": "You build."},
     },
-    "permission": {"edit": "allow", "bash": "ask"},
-    "plugin": ["my-plugin@1.0.0"],
+    "permissions": [
+        {"action": "edit", "resource": "*", "effect": "allow"},
+        {"action": "shell", "resource": "git *", "effect": "ask"},
+    ],
+    "plugins": ["my-plugin@1.0.0"],
     "instructions": ["CONTEXT.md"],
 }
 
 TUI_FIXTURE = {
-    "$schema": "https://opencode.ai/tui.json",
-    "theme": "tokyonight",
+    "$schema": "https://opencode.ai/v2/cli.json",
+    "theme": {"name": "tokyonight", "mode": "system"},
     "mouse": True,
-    "scroll_speed": 2.0,
+    "scroll": {"speed": 2.0, "acceleration": True},
 }
 
 

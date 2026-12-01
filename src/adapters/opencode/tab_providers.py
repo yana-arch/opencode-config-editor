@@ -42,6 +42,166 @@ def match_models_against_catalog(key, models_dict, catalog, reference_provider=N
     return entries, ambiguous_data, fallback_data
 
 
+class ProviderSettingsDialog(QDialog):
+    """Form editor for V2 provider `settings`.
+
+    Common fields (baseURL / apiKey / timeouts) are plain inputs; the eye button
+    on apiKey keeps secrets off screen. Keys this editor does not model are kept
+    verbatim in the "Other settings" JSON box so nothing is lost on Save.
+    """
+
+    FORM_KEYS = {
+        "baseURL", "apiKey", "enterpriseUrl", "timeout", "headerTimeout",
+        "chunkTimeout", "headers", "body",
+    }
+
+    def __init__(self, parent=None, name="", settings=None):
+        super().__init__(parent)
+        self.setWindowTitle(f"Provider Settings - {name}" if name else "Provider Settings")
+        self.setMinimumWidth(520)
+        settings = dict(settings) if isinstance(settings, dict) else {}
+        self._timeouts = {}
+
+        form = QFormLayout(self)
+        form.addRow(QLabel(
+            "V2 provider settings. API keys are masked; click the eye to reveal."))
+
+        self.base_edit = MaskedLineEdit(settings.get("baseURL", ""), self,
+                                        field_name="baseURL",
+                                        placeholder="https://api.example.com/v1")
+        form.addRow("Base URL", self.base_edit)
+
+        self.apikey_edit = MaskedLineEdit(settings.get("apiKey", ""), self,
+                                          field_name="apiKey", secret=True,
+                                          placeholder="{env:OPENAI_API_KEY}")
+        form.addRow("API key", self.apikey_edit)
+
+        self.enterprise_edit = MaskedLineEdit(settings.get("enterpriseUrl", ""), self,
+                                              field_name="enterpriseUrl")
+        form.addRow("Enterprise URL (GitHub)", self.enterprise_edit)
+
+        for label, key in (("Request timeout", "timeout"),
+                           ("Header timeout", "headerTimeout"),
+                           ("Stream chunk timeout", "chunkTimeout")):
+            row = QWidget(self)
+            lay = QHBoxLayout(row)
+            lay.setContentsMargins(0, 0, 0, 0)
+            spin = QSpinBox()
+            spin.setRange(0, 2**31 - 1)
+            spin.setSpecialValueText("(unset)")
+            value = settings.get(key)
+            if isinstance(value, int) and not isinstance(value, bool):
+                spin.setValue(value)
+            lay.addWidget(spin, 1)
+            off = QCheckBox("no timeout (false)")
+            off.setChecked(value is False)
+            lay.addWidget(off)
+            form.addRow(label, row)
+            self._timeouts[key] = (spin, off)
+
+        self.other_editor = QPlainTextEdit(self)
+        self.other_editor.setMaximumHeight(120)
+        self.other_editor.setPlaceholderText('{"customOption": 123}')
+        leftover = {k: v for k, v in settings.items() if k not in self.FORM_KEYS}
+        if leftover:
+            self.other_editor.setPlainText(
+                json.dumps(leftover, indent=2, ensure_ascii=False))
+        form.addRow("Other settings (JSON)", self.other_editor)
+
+        helpers = QHBoxLayout()
+        load_btn = QPushButton("Load from file...")
+        load_btn.clicked.connect(self._load_file)
+        paste_btn = QPushButton("Paste from clipboard")
+        paste_btn.clicked.connect(self._paste)
+        helpers.addWidget(load_btn)
+        helpers.addWidget(paste_btn)
+        helpers.addStretch(1)
+        form.addRow("", self._wrap(helpers))
+
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.accepted.connect(self._try_accept)
+        buttons.rejected.connect(self.reject)
+        form.addRow(buttons)
+
+    @staticmethod
+    def _wrap(layout):
+        w = QWidget()
+        w.setLayout(layout)
+        return w
+
+    def _load_file(self):
+        path, _ = QFileDialog.getOpenFileName(self, "Load Settings", "",
+                                              "JSON files (*.json);;All files (*)")
+        if not path:
+            return
+        try:
+            data = json.loads(Path(path).read_text(encoding="utf-8-sig"))
+            if not isinstance(data, dict):
+                raise ValueError("Settings must be a JSON object")
+            self._apply(data)
+        except (OSError, ValueError, json.JSONDecodeError) as e:
+            QMessageBox.warning(self, "Load Error", str(e))
+
+    def _paste(self):
+        text = QApplication.clipboard().text()
+        try:
+            data = json.loads(text)
+            if not isinstance(data, dict):
+                raise ValueError("Settings must be a JSON object")
+            self._apply(data)
+        except (ValueError, json.JSONDecodeError) as e:
+            QMessageBox.warning(self, "Paste Error", str(e))
+
+    def _apply(self, data):
+        """Fill the form from a settings dict (used by Load / Paste)."""
+        self.base_edit.set_value(data.get("baseURL", ""))
+        self.apikey_edit.set_value(data.get("apiKey", ""))
+        self.enterprise_edit.set_value(data.get("enterpriseUrl", ""))
+        for key, (spin, off) in self._timeouts.items():
+            value = data.get(key)
+            off.setChecked(value is False)
+            spin.setValue(value if isinstance(value, int) and not isinstance(value, bool) else 0)
+        leftover = {k: v for k, v in data.items() if k not in self.FORM_KEYS}
+        self.other_editor.setPlainText(
+            json.dumps(leftover, indent=2, ensure_ascii=False) if leftover else "")
+
+    def values(self):
+        out = {}
+        for key, edit in (("baseURL", self.base_edit),
+                          ("apiKey", self.apikey_edit),
+                          ("enterpriseUrl", self.enterprise_edit)):
+            value = edit.value().strip()
+            if value:
+                out[key] = value
+        for key, (spin, off) in self._timeouts.items():
+            if off.isChecked():
+                out[key] = False
+            elif spin.value():
+                out[key] = spin.value()
+        text = self.other_editor.toPlainText().strip()
+        if text:
+            try:
+                extra = json.loads(text)
+            except json.JSONDecodeError as e:
+                QMessageBox.warning(self, "Invalid JSON", f"Other settings: {e}")
+                return None
+            if not isinstance(extra, dict):
+                QMessageBox.warning(self, "Invalid JSON", "Other settings must be an object")
+                return None
+            for key, value in extra.items():
+                if key in self.FORM_KEYS:
+                    QMessageBox.warning(
+                        self, "Duplicate key",
+                        f"'{key}' is already edited in the form; remove it from Other settings.")
+                    return None
+                out[key] = value
+        return out
+
+    def _try_accept(self):
+        if self.values() is not None:
+            self.accept()
+
+
 # Providers tab
 class ProvidersTab(QWidget):
     """Providers tab: search, inline edits, soft delete via the trash file."""
@@ -83,7 +243,7 @@ class ProvidersTab(QWidget):
         self.table = QTableWidget()
         self.table.setColumnCount(5)
         self.table.setHorizontalHeaderLabels([
-            "Provider", "npm", "Name", "Models / Options", "Actions"
+            "Provider", "package", "Name", "Models / Settings", "Actions"
         ])
         self.table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
         self.table.setSelectionBehavior(QTableWidget.SelectRows)
@@ -98,7 +258,21 @@ class ProvidersTab(QWidget):
 
     # --- data helpers ---
     def _providers(self) -> dict:
-        return section(self.app.cfg.data, "provider") if self.app.cfg else {}
+        """V2 provider map; V1 `provider` is read-only."""
+        if not self.app.cfg:
+            return {}
+        data = self.app.cfg.data
+        current = data.get("providers")
+        return current if isinstance(current, dict) else section(data, "provider")
+
+    def _v2_providers(self) -> dict:
+        """Ensure and return the native V2 `providers` map."""
+        if not self.app.cfg:
+            return {}
+        current = self.app.cfg.data.get("providers")
+        if not isinstance(current, dict):
+            current = self.app.cfg.data["providers"] = {}
+        return current
 
     def _cfg_path(self):
         """Path of the loaded config file; None (no file) means no trash."""
@@ -122,13 +296,14 @@ class ProvidersTab(QWidget):
         if not isinstance(cfg, dict):
             return False
         return any(isinstance(cfg.get(f), str) and text in cfg[f].lower()
-                   for f in ("npm", "name"))
+                   for f in ("package", "name"))
 
     @staticmethod
     def _summary(cfg) -> str:
         cfg = cfg if isinstance(cfg, dict) else {}
         n_models = len(cfg["models"]) if isinstance(cfg.get("models"), dict) else 0
-        base_url = cfg["options"].get("baseURL", "") if isinstance(cfg.get("options"), dict) else ""
+        settings = cfg.get("settings")
+        base_url = (settings or cfg.get("options", {})).get("baseURL", "") if isinstance(settings, dict) or isinstance(cfg.get("options"), dict) else ""
         return f"{n_models} models  {base_url}"
 
     def _filter_providers(self, text: str = ""):
@@ -171,9 +346,9 @@ class ProvidersTab(QWidget):
         cfg = cfg if valid else {}
         self.table.setItem(row, 0, QTableWidgetItem(key))
 
-        npm_edit = MaskedLineEdit(cfg.get("npm", ""), field_name="npm")
+        npm_edit = MaskedLineEdit(cfg.get("package", cfg.get("npm", "")), field_name="package")
         npm_edit.edit.editingFinished.connect(
-            lambda r=row, w=npm_edit: self._commit_inline(r, "npm", w))
+            lambda r=row, w=npm_edit: self._commit_inline(r, "package", w))
         npm_edit.setEnabled(valid)
         self.table.setCellWidget(row, 1, npm_edit)
 
@@ -190,7 +365,7 @@ class ProvidersTab(QWidget):
         summary.setToolTip(self._tooltip_json(cfg))
         cell_layout.addWidget(summary, 1)
         # Buttons resolve the key at click time: the key cell renames in place.
-        for text, slot in (("Models...", self._edit_models), ("Options...", self._edit_options)):
+        for text, slot in (("Models...", self._edit_models), ("Settings...", self._edit_options)):
             btn = QPushButton(text)
             btn.clicked.connect(lambda _, r=row, s=slot: s(self._row_key(r)))
             btn.setEnabled(valid)
@@ -215,17 +390,20 @@ class ProvidersTab(QWidget):
         if not isinstance(cfg, dict):
             return ""
         shown = dict(cfg)
-        options = shown.get("options")
+        options = shown.get("settings", shown.get("options"))
         if isinstance(options, dict) and options.get("apiKey"):
             options = dict(options)
             options["apiKey"] = _mask(str(options["apiKey"]))
-            shown["options"] = options
+            if isinstance(shown.get("settings"), dict):
+                shown["settings"] = options
+            else:
+                shown["options"] = options
         return json.dumps(shown, ensure_ascii=False, indent=2)[:4000]
 
     def _fill_trash_row(self, row, key, entry):
         """Display-only row for a deleted provider: Restore / Delete permanently."""
         cfg = entry if isinstance(entry, dict) else {}
-        for col, text in enumerate((key, cfg.get("npm", ""), cfg.get("name", ""),
+        for col, text in enumerate((key, cfg.get("package", cfg.get("npm", "")), cfg.get("name", ""),
                                     self._summary(cfg))):
             item = QTableWidgetItem(str(text))
             item.setFlags(item.flags() & ~Qt.ItemIsEditable)
@@ -286,7 +464,7 @@ class ProvidersTab(QWidget):
         self.app.mark_dirty()
         self._update_status()
 
-    _FIELD_COL = {"npm": 1, "name": 2}
+    _FIELD_COL = {"package": 1, "name": 2}
 
     def _commit_inline(self, row, field, widget):
         """Write-through for the npm/name cells so a table rebuild (search,
@@ -310,7 +488,7 @@ class ProvidersTab(QWidget):
 
     @staticmethod
     def _apply_field(prov: dict, field: str, value: str):
-        """Set the field, or drop it when empty (never writes "npm": "")."""
+        """Set the field, or drop it when empty (never writes "package": "")."""
         if value:
             prov[field] = value
         else:
@@ -331,14 +509,14 @@ class ProvidersTab(QWidget):
             return
 
         name = name.strip()
-        providers = self.app.cfg.data.setdefault("provider", {})
+        providers = self._v2_providers()
 
         if name in providers:
             QMessageBox.warning(self, "Error", f"Provider '{name}' already exists")
             return
 
         providers[name] = {
-            "npm": "@ai-sdk/openai",
+            "package": "aisdk:@ai-sdk/openai",
             "name": name,
             "models": {}
         }
@@ -392,7 +570,7 @@ class ProvidersTab(QWidget):
         row = self._row_of(name)
         if isinstance(entry, dict) and row is not None:
             # Include inline edits that haven't been committed yet.
-            for fld, widget in zip(("npm", "name"), self.rows[row][1:]):
+            for fld, widget in zip(("package", "name"), self.rows[row][1:]):
                 if self._differs(entry, fld, widget.value()):
                     self._apply_field(entry, fld, widget.value())
         path = self._cfg_path()
@@ -421,7 +599,7 @@ class ProvidersTab(QWidget):
                                 f"'{name}' is no longer in the trash file")
             self.refresh()
             return
-        providers = self.app.cfg.data.setdefault("provider", {})
+        providers = self._v2_providers()
         if not isinstance(providers, dict):
             QMessageBox.warning(self, "Restore Provider",
                                 "The config's 'provider' value is not an object; fix it in Raw JSON")
@@ -470,7 +648,7 @@ class ProvidersTab(QWidget):
             QMessageBox.warning(self, "Import Error", str(e))
             return
 
-        providers = self.app.cfg.data.setdefault("provider", {})
+        providers = self._v2_providers()
         added = 0
         updated = 0
 
@@ -506,7 +684,7 @@ class ProvidersTab(QWidget):
 
         # Fill the dialog's reference-provider combo (silently loads bundled catalog).
         try_load_bundled_catalog(self.app.model_catalog)
-        providers = self.app.cfg.data.setdefault("provider", {})
+        providers = self._v2_providers()
         dlg = FetchProviderModelsDialog(self, catalog=self.app.model_catalog,
                                         providers=providers)
         if dlg.exec() != QDialog.Accepted:
@@ -655,7 +833,7 @@ class ProvidersTab(QWidget):
         if not path:
             return
 
-        providers = section(self.app.cfg.data, "provider")
+        providers = self._providers()
         if not providers:
             QMessageBox.information(self, "Export", "No providers to export")
             return
@@ -670,7 +848,7 @@ class ProvidersTab(QWidget):
     def _edit_models(self, name: str):
         """Edit models for provider"""
         self.app.snapshot_state()
-        providers = section(self.app.cfg.data, "provider")
+        providers = self._providers()
         if name not in providers:
             return
 
@@ -683,31 +861,24 @@ class ProvidersTab(QWidget):
     def _edit_options(self, name: str):
         """Edit options for provider"""
         self.app.snapshot_state()
-        providers = section(self.app.cfg.data, "provider")
+        providers = self._providers()
         if name not in providers:
             return
 
-        current = providers[name].get("options", {})
-        dlg = JsonImportDialog(
-            self, f"Options - {name}",
-            "Edit provider options (baseURL, headers, etc.)"
-        )
-        dlg.editor.setPlainText(json.dumps(current, indent=2, ensure_ascii=False))
-
+        current = providers[name].get("settings", providers[name].get("options", {}))
+        dlg = ProviderSettingsDialog(self, name, current)
         if dlg.exec() == QDialog.Accepted:
-            try:
-                options = json.loads(dlg.editor.toPlainText())
-                if not isinstance(options, dict):
-                    raise ValueError("Options must be a JSON object")
-                providers[name]["options"] = options
-                self.app.mark_dirty()
-                self.refresh()
-            except (json.JSONDecodeError, ValueError) as e:
-                QMessageBox.warning(self, "Error", str(e))
+            settings = dlg.values()
+            if settings is None:
+                return
+            providers[name]["settings"] = settings
+            providers[name].pop("options", None)
+            self.app.mark_dirty()
+            self.refresh()
 
     def _health_check_providers(self):
         """Run connectivity and health check for configured providers"""
-        providers = section(self.app.cfg.data, "provider") if self.app.cfg else {}
+        providers = self._providers() if self.app.cfg else {}
         # Project-scoped {file:...} API keys resolve against the config's dir.
         cfg_path = str(self.app.cfg.path) if self.app.cfg else ""
         dlg = ProviderHealthCheckDialog(self, providers=providers, config_path=cfg_path)
@@ -718,7 +889,7 @@ class ProvidersTab(QWidget):
         shortcut). Committed edits and renames already live in cfg.data
         (write-through), so untouched fields keep whatever `data` holds (incl.
         Raw JSON edits) and providers missing from `data` are never recreated."""
-        providers = data.get("provider")
+        providers = data.get("providers", data.get("provider"))
         if not isinstance(providers, dict):
             return
         cfg_providers = self._providers()
@@ -728,6 +899,6 @@ class ProvidersTab(QWidget):
                 continue    # removed (e.g. in Raw JSON) or malformed: never resurrect
             base = cfg_providers.get(key)
             base = base if isinstance(base, dict) else {}
-            for fld, widget in (("npm", npm_edit), ("name", name_edit)):
+            for fld, widget in (("package", npm_edit), ("name", name_edit)):
                 if self._differs(base, fld, widget.value()):
                     self._apply_field(prov, fld, widget.value())

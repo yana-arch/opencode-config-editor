@@ -443,9 +443,9 @@ def test_apply_fetched_provider_persists_url_and_key():
         base_url="https://openrouter.ai/api/v1",
         api_key="the" + "-key", save_api_key=True,
         npm="@ai-sdk/openai-compatible")
-    assert prov["npm"] == "@ai-sdk/openai-compatible"
+    assert prov["package"] == "aisdk:@ai-sdk/openai-compatible"
     assert prov["name"] == "openrouter"
-    opts = prov["options"]
+    opts = prov["settings"]
     assert opts["baseURL"] == "https://openrouter.ai/api/v1"
     assert opts["apiKey"] == "the" + "-key"
     assert prov["models"] == {"openai/gpt-4o": {"name": "GPT-4o"}}
@@ -457,31 +457,31 @@ def test_apply_fetched_provider_unchecked_key_not_written():
     prov, _ = app.apply_fetched_provider(
         providers, "p", {"m": {}},
         base_url="https://x/v1", api_key="the" + "-key", save_api_key=False)
-    assert prov["options"] == {"baseURL": "https://x/v1"}
+    assert prov["settings"] == {"baseURL": "https://x/v1"}
 
 
 def test_apply_fetched_provider_keeps_existing_provider_fields():
-    providers = {"p": {"npm": "@my/custom", "name": "Pretty",
-                       "options": {"apiKey": "old" + "-key", "headers": {"X": "1"}},
+    providers = {"p": {"package": "@my/custom", "name": "Pretty",
+                       "settings": {"apiKey": "old" + "-key", "headers": {"X": "1"}},
                        "models": {"old-model": {"name": "Old"}}}}
     prov, summary = app.apply_fetched_provider(
         providers, "p", {"new-model": {}},
         base_url="https://new/v1", api_key="", save_api_key=True)
-    assert prov["npm"] == "@my/custom"           # existing npm kept
+    assert prov["package"] == "@my/custom"       # existing package kept
     assert prov["name"] == "Pretty"
-    assert prov["options"]["baseURL"] == "https://new/v1"
-    assert prov["options"]["apiKey"] == "old" + "-key"   # empty field never wipes
-    assert prov["options"]["headers"] == {"X": "1"}
+    assert prov["settings"]["baseURL"] == "https://new/v1"
+    assert prov["settings"]["apiKey"] == "old" + "-key"   # empty field never wipes
+    assert prov["settings"]["headers"] == {"X": "1"}
     assert set(prov["models"]) == {"old-model", "new-model"}
     assert prov["models"]["old-model"] == {"name": "Old"}  # not overwritten
     assert summary == {"added": ["new-model"], "kept": [], "removed": []}
 
 
 def test_apply_fetched_provider_repairs_bad_options():
-    providers = {"p": {"options": "oops", "models": []}}
+    providers = {"p": {"settings": "oops", "models": []}}
     prov, _ = app.apply_fetched_provider(providers, "p", {"m": {}},
                                          base_url="https://x/v1")
-    assert prov["options"] == {"baseURL": "https://x/v1"}
+    assert prov["settings"] == {"baseURL": "https://x/v1"}
     assert prov["models"] == {"m": {}}
 
 

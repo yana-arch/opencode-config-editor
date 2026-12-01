@@ -157,7 +157,7 @@ def test_providers_tab_add_from_api_creates_new_provider(qapp, catalog, monkeypa
 
     tab._fetch_new_provider()
 
-    providers = app.section(fake.cfg.data, "provider")
+    providers = app.section(fake.cfg.data, "providers")
     assert "brand-new" in providers
     assert set(providers["brand-new"]["models"]) == {"m-a", "m-b"}
 

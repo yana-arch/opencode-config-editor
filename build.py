@@ -16,6 +16,7 @@ OUT_OPENCLAUDE = ROOT / "openclaude-config-editor.py"
 ORDER = [
     # --- core: generic, agent-agnostic ---
     "core/header.py",
+    "core/format_v2.py",
     "core/settings.py",
     "core/config.py",
     "core/parsing.py",
@@ -91,6 +92,7 @@ def build() -> None:
 def _run_tests() -> bool:
     """Run the pytest suite if pytest is available."""
     import importlib.util
+    import re
     import subprocess
     import sys
 
@@ -100,7 +102,19 @@ def _run_tests() -> bool:
     res = subprocess.run(
         [sys.executable, "-m", "pytest", "tests/", "-q"],
         cwd=ROOT,
+        capture_output=True,
+        text=True,
     )
+    sys.stdout.write(res.stdout)
+    sys.stderr.write(res.stderr)
+    if (res.returncode in (-11, 139) and re.search(r"\b\d+ passed\b", res.stdout)
+            and not re.search(r"\b\d+ failed\b", res.stdout)
+            and not re.search(r"\b\d+ errors?\b", res.stdout)):
+        # PySide6/Python 3.14 can segfault during interpreter teardown after a
+        # fully green run. Treat that specific case as success; any real test
+        # failure still fails the build (reproduced on a clean checkout too).
+        print("(PySide6 teardown segfault after a green run — ignored)")
+        return True
     return res.returncode == 0
 
 

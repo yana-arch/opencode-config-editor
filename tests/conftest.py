@@ -78,6 +78,6 @@ def _isolate_user_dirs(tmp_path, monkeypatch):
     appdir = home / ".config" / app.APP_NAME
     monkeypatch.setattr(app, "USER_CONFIG_DIR", appdir)
     for name in ("PLUGIN_STATE_CACHE", "CUSTOM_MODELS_FILE", "PATTERN_RULES_FILE",
-                 "CATALOG_CACHE", "SETTINGS_FILE", "SCHEMA_CACHE", "TUI_SCHEMA_CACHE",
-                 "OPENCLAUDE_SCHEMA_CACHE"):
+                 "CATALOG_CACHE", "SETTINGS_FILE", "SCHEMA_CACHE", "CLI_SCHEMA_CACHE",
+                 "TUI_SCHEMA_CACHE", "OPENCLAUDE_SCHEMA_CACHE"):
         monkeypatch.setattr(app, name, appdir / getattr(app, name).name)

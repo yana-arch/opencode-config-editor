@@ -64,6 +64,9 @@ def parse_mcp_import(obj: dict) -> dict:
         obj = obj["mcpServers"]
     elif isinstance(obj, dict) and isinstance(obj.get("mcp"), dict) and obj["mcp"]:
         obj = obj["mcp"]
+    # V2 wraps servers under mcp.servers.
+    if isinstance(obj, dict) and isinstance(obj.get("servers"), dict) and obj["servers"]:
+        obj = obj["servers"]
 
     if isinstance(obj, dict) and obj and all(isinstance(v, dict) for v in obj.values()):
         converted = {}

@@ -455,15 +455,36 @@ class MainWindow(QMainWindow):
 
     def _paths_for_mode(self, mode: str, project: Path = None) -> tuple:
         home = Path.home()
+        config_dir = home / ".config" / "opencode"
         if mode == "global":
-            oc = home / ".config" / "opencode" / "opencode.json"
-            tui = home / ".config" / "opencode" / "tui.json"
+            oc = config_dir / "opencode.json"
         else:
             proj = project or self.cwd
             dot_oc = proj / ".opencode"
             oc = (dot_oc / "opencode.json") if (dot_oc / "opencode.json").exists() else (proj / "opencode.json")
-            tui = (dot_oc / "tui.json") if (dot_oc / "tui.json").exists() else (proj / "tui.json")
-        return oc, tui
+        # V2 has no project-local client config: cli.json is always global.
+        return oc, config_dir / "cli.json"
+
+    def _make_cli_config(self, cli_path: Path):
+        """Load cli.json, or migrate a legacy global tui.json into memory.
+
+        The legacy file is never written back.  A migrated config starts dirty
+        so the next Save creates the V2 cli.json next to it.
+        """
+        cfg = ConfigFile(cli_path, "tui")
+        cfg.legacy_tui = False
+        self._legacy_cli_notes = []
+        if cli_path.exists():
+            cfg.load()
+            return cfg
+        legacy = cli_path.parent / "tui.json"
+        if legacy.exists():
+            old = ConfigFile(legacy, "tui")
+            if old.load() and isinstance(old.data, dict):
+                cfg.data, self._legacy_cli_notes = convert_tui_to_cli(old.data)
+                cfg.legacy_tui = True
+                cfg.error = None
+        return cfg
 
     def _load_global(self):
         self.mode = "global"
@@ -487,23 +508,25 @@ class MainWindow(QMainWindow):
                 return
 
         self.cfg_oc = ConfigFile(oc_path, "opencode")
-        self.cfg_tui = ConfigFile(tui_path, "tui")
+        self.cfg_tui = self._make_cli_config(tui_path)
         self.cfg_oc.load()
-        self.cfg_tui.load()
+        if not self.cfg_tui.legacy_tui:
+            self.cfg_tui.load()
 
         self.dirty_oc = False
-        self.dirty_tui = False
+        self.dirty_tui = bool(getattr(self.cfg_tui, "legacy_tui", False))
         self._snap_oc = False
         self._snap_tui = False
         self.undo_oc = UndoManager()
         self.undo_tui = UndoManager()
 
         oc_exists = oc_path.exists()
-        tui_exists = tui_path.exists()
-        self.status_bar.showMessage(
-            f"opencode.json [{'✓' if oc_exists else '✗'}]  "
-            f"tui.json [{'✓' if tui_exists else '✗'}]"
-        )
+        cli_exists = tui_path.exists()
+        message = (f"opencode.json [{'✓' if oc_exists else '✗'}]  "
+                   f"cli.json [{'✓' if cli_exists else '✗'}]")
+        if getattr(self.cfg_tui, "legacy_tui", False):
+            message += "  (legacy tui.json migrated in memory — save to create cli.json)"
+        self.status_bar.showMessage(message)
         self.refresh_tabs()
 
     def _update_catalog_status(self):
@@ -550,9 +573,22 @@ class MainWindow(QMainWindow):
             self._snap_oc = False
             self.undo_oc = UndoManager()
         elif kind == "tui":
-            self.cfg_tui = ConfigFile(Path(path), kind)
-            self.cfg_tui.load()
-            self.dirty_tui = False
+            source = Path(path)
+            if source.name.lower().startswith("tui"):
+                # V1 file: migrate in memory and target the V2 cli.json sibling.
+                old = ConfigFile(source, "tui")
+                old.load()
+                self.cfg_tui = ConfigFile(source.parent / "cli.json", "tui")
+                self.cfg_tui.data, self._legacy_cli_notes = convert_tui_to_cli(
+                    old.data if isinstance(old.data, dict) else {})
+                self.cfg_tui.legacy_tui = True
+                self.dirty_tui = True
+                self.status_bar.showMessage(
+                    "Legacy tui.json loaded as cli.json V2 — original file untouched")
+            else:
+                self.cfg_tui = self._make_cli_config(source)
+                self.cfg_tui.load()
+                self.dirty_tui = False
             self._snap_tui = False
             self.undo_tui = UndoManager()
         else:
@@ -748,7 +784,7 @@ class MainWindow(QMainWindow):
 
         for label, cfg, data, kind in [
             ("opencode.json", self.cfg_oc, oc_data, "opencode"),
-            ("tui.json", self.cfg_tui, tui_data, "tui"),
+            ("cli.json", self.cfg_tui, tui_data, "tui"),
         ]:
             if cfg is None or data is None:
                 continue
@@ -776,9 +812,9 @@ class MainWindow(QMainWindow):
             if ok:
                 self.dirty_tui = False
                 self._snap_tui = False
-                self.status_bar.showMessage(f"tui.json: {msg}")
+                self.status_bar.showMessage(f"cli.json: {msg}")
             else:
-                QMessageBox.critical(self, "Save Error (tui.json)", msg)
+                QMessageBox.critical(self, "Save Error (cli.json)", msg)
                 return
 
         self.refresh_tabs()
@@ -789,7 +825,7 @@ class MainWindow(QMainWindow):
             return
 
         for label, cfg, kind in [("opencode.json", self.cfg_oc, "opencode"),
-                                 ("tui.json", self.cfg_tui, "tui")]:
+                                 ("cli.json", self.cfg_tui, "tui")]:
             if cfg is None:
                 continue
             path, _ = QFileDialog.getSaveFileName(
@@ -820,7 +856,7 @@ class MainWindow(QMainWindow):
         if self.cfg_oc is None and self.cfg_tui is None:
             QMessageBox.information(self, "Export", "No file is currently open")
             return
-        for label, cfg in [("opencode", self.cfg_oc), ("tui", self.cfg_tui)]:
+        for label, cfg in [("opencode", self.cfg_oc), ("cli", self.cfg_tui)]:
             if cfg is None:
                 continue
             path, _ = QFileDialog.getSaveFileName(
@@ -844,8 +880,11 @@ class MainWindow(QMainWindow):
             return
         if self.cfg_oc and not self.cfg_oc.load():
             QMessageBox.warning(self, "Reload Error", self.cfg_oc.error or "Failed to reload opencode.json")
-        if self.cfg_tui and not self.cfg_tui.load():
-            QMessageBox.warning(self, "Reload Error", self.cfg_tui.error or "Failed to reload tui.json")
+        if self.cfg_tui:
+            if getattr(self.cfg_tui, "legacy_tui", False):
+                self.cfg_tui = self._make_cli_config(self.cfg_tui.path)
+            elif not self.cfg_tui.load():
+                QMessageBox.warning(self, "Reload Error", self.cfg_tui.error or "Failed to reload cli.json")
         self.dirty_oc = False
         self.dirty_tui = False
         self._snap_oc = False

@@ -12,7 +12,7 @@ class RawJsonTab(QWidget):
         toolbar = QHBoxLayout()
         self.file_combo = QComboBox()
         self.file_combo.addItem("opencode.json", "opencode")
-        self.file_combo.addItem("tui.json", "tui")
+        self.file_combo.addItem("cli.json", "tui")
         self.file_combo.currentIndexChanged.connect(self._switch_file)
         toolbar.addWidget(QLabel(" Raw: "))
         toolbar.addWidget(self.file_combo)

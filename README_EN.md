@@ -25,6 +25,13 @@ Managing configuration files across modern AI coding agents is error-prone and i
 
 **OpenCode Config Editor** solves these challenges by providing a robust PySide6 GUI with bidirectional schema validation, surgical JSON patching, layered inheritance inspection, live provider API discovery, and zero-exposure credential masking.
 
+### 🆕 Native OpenCode V2 support
+
+- **Server/project config (`opencode.json(c)`)** is written in the native V2 shape: `permissions[]` + `policies[]`, `agents`, `commands`, `providers` (`package`/`settings`/`modelID`), `mcp.servers` (`disabled`, `timeout.{catalog,execution}`), `snapshots`, `media`, `update`, `experimental.subagent_depth`, array `skills`, compaction `keep.tokens`/`buffer`, plus `references`, `websearch`, `warming`, `worktree`, `timezone`, `automations`.
+- **Terminal client config**: the **CLI / TUI** tab reads/writes `~/.config/opencode/cli.json` (all 19 groups). A V1 `tui.json` is only a one-time migration source: it is read and converted in memory, never overwritten. V2 has no project-local client config.
+- **V1 files still load**: legacy keys are shown read-only with hints. Use **Tools → Universal Config Converter** with the *OpenCode V2 Native* / *OpenCode V2 CLI* targets to preview and convert field by field.
+- Validation uses the two official draft 2020-12 schemas and warns about V1 fields V2 ignores (`logLevel`, `server`, `compaction.tail_turns`, …). V1 plugin implementations do **not** run on V2 even after renaming the config key — the editor migrates configuration, not plugin code.
+
 ---
 
 ## 🏗️ Workflow Architecture

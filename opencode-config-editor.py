@@ -94,8 +94,11 @@ APP_NAME = "opencode-config-editor"
 APP_VERSION = "4.4.1"
 USER_CONFIG_DIR = Path.home() / ".config" / APP_NAME
 SCHEMA_URL = "https://opencode.ai/config.json"
+CLI_SCHEMA_URL = "https://opencode.ai/v2/cli.json"
+# Legacy aliases kept so older callers/tests importing them still work.
 TUI_SCHEMA_URL = "https://opencode.ai/tui.json"
 SCHEMA_CACHE = USER_CONFIG_DIR / "config-schema.json"
+CLI_SCHEMA_CACHE = USER_CONFIG_DIR / "cli-schema.json"
 TUI_SCHEMA_CACHE = USER_CONFIG_DIR / "tui-schema.json"
 PLUGIN_STATE_CACHE = USER_CONFIG_DIR / "plugin-state.json"
 # Soft-deleted providers (opencode + openclaude), kept OUT of the agent config:
@@ -119,10 +122,25 @@ OPENCODE_KEYS = {
     "tool_output", "compaction", "experimental",
 }
 
-TUI_KEYS = {
-    "$schema", "theme", "keybinds", "plugin", "plugin_enabled",
-    "leader_timeout", "attention", "prompt", "scroll_speed",
-    "scroll_acceleration", "diff_style", "cursor", "mouse",
+# Native V2 opencode.json keys (V1 keys remain accepted by OpenCode but are
+# surfaced as migration hints by core.format_v2.legacy_findings).
+OPENCODE_V2_KEYS = OPENCODE_KEYS | {
+    "update", "policies", "permissions", "agents", "commands", "providers",
+    "plugins", "snapshots", "media", "references", "timezone", "automations",
+    "websearch", "warming", "worktree",
+}
+
+# Native V2 cli.json keys (19 groups published in https://opencode.ai/v2/cli.json).
+CLI_KEYS = {
+    "$schema", "theme", "keybinds", "plugins", "leader", "scroll", "attention",
+    "diffs", "terminal", "prompt", "session", "tabs", "mini", "debug",
+    "experimental", "animations", "highlights", "mouse", "cursor",
+}
+
+# Kept for backward compatibility with code/tests that still use the V1 name.
+TUI_KEYS = CLI_KEYS | {
+    "plugin", "plugin_enabled", "leader_timeout", "scroll_speed",
+    "scroll_acceleration", "diff_style",
 }
 
 # Model fields that can be bulk-edited
@@ -132,6 +150,598 @@ MODEL_FIELDS = [
     "limit.context", "limit.output"
 ]
 
+"""Native OpenCode V2 config helpers (pure Python, no Qt).
+
+Source of truth: https://opencode.ai/docs/config, /docs/migrate-v1,
+/docs/cli/config and the published JSON schemas at https://opencode.ai/config.json
+and https://opencode.ai/v2/cli.json.
+
+The functions here never mutate their input.  They return ``(data, notes)``
+where ``notes`` explains every legacy field that was renamed or dropped, so the
+UI can show an honest migration preview.
+"""
+from copy import deepcopy
+
+CONFIG_V2_SCHEMA = "https://opencode.ai/config.json"
+CLI_V2_SCHEMA = "https://opencode.ai/v2/cli.json"
+
+# Keys that only exist in native V2 configuration.
+CONFIG_V2_ONLY_KEYS = {
+    "update", "policies", "permissions", "agents", "commands", "providers",
+    "plugins", "snapshots", "media", "references", "timezone", "automations",
+    "websearch", "warming", "worktree", "default_agent",
+}
+
+# V1 top-level keys with a documented V2 equivalent or that V2 ignores.
+CONFIG_LEGACY_KEYS = {
+    "autoupdate", "snapshot", "agent", "mode", "command", "provider", "plugin",
+    "permission", "tools", "attachment", "reference", "small_model",
+    "subagent_depth", "logLevel", "server", "enabled_providers",
+    "disabled_providers",
+}
+
+CLI_V2_KEYS = {
+    "$schema", "theme", "keybinds", "plugins", "leader", "scroll", "attention",
+    "diffs", "terminal", "prompt", "session", "tabs", "mini", "debug",
+    "experimental", "animations", "highlights", "mouse", "cursor",
+}
+
+CLI_LEGACY_KEYS = {
+    "theme", "plugin", "plugin_enabled", "keybinds", "diff_style",
+    "leader_timeout", "scroll_speed", "scroll_acceleration", "attention",
+    "prompt", "mouse", "cursor", "leader",
+}
+
+# V1 permission actions renamed in V2.
+PERMISSION_ACTION_RENAME = {
+    "bash": "shell", "task": "subagent", "write": "edit", "patch": "edit",
+}
+
+PROVIDER_ID_RENAME = {
+    "azure-cognitive-services": "azure",
+    "google-vertex-anthropic": "google-vertex",
+}
+
+OAUTH_FIELD_RENAME = {
+    "clientId": "client_id", "clientSecret": "client_secret",
+    "callbackPort": "callback_port", "redirectUri": "redirect_uri",
+}
+
+# V1 provider-model fields V2 intentionally ignores.
+IGNORED_MODEL_FIELDS = {
+    "release_date", "attachment", "reasoning", "temperature", "experimental",
+}
+
+SETTINGS_KEYS = {
+    "apiKey", "baseURL", "enterpriseUrl", "timeout", "headerTimeout",
+    "chunkTimeout",
+}
+
+
+def _note(notes, key, message):
+    notes.append(f"{key}: {message}")
+
+
+def is_native_v2(data):
+    """True when *data* uses native V2 syntax (V1 fields are still accepted)."""
+    if not isinstance(data, dict):
+        return False
+    # A dict-valued `permissions` belongs to OpenClaude settings; only the
+    # V2 ordered array is an OpenCode V2 marker.
+    if (CONFIG_V2_ONLY_KEYS - {"permissions", "policies"}).intersection(data):
+        return True
+    if isinstance(data.get("permissions"), list) or isinstance(data.get("policies"), list):
+        return True
+    mcp = data.get("mcp")
+    if isinstance(mcp, dict) and "servers" in mcp:
+        return True
+    comp = data.get("compaction")
+    if isinstance(comp, dict) and ("keep" in comp or "buffer" in comp):
+        return True
+    skills = data.get("skills")
+    if isinstance(skills, list):
+        return True
+    exp = data.get("experimental")
+    if isinstance(exp, dict) and ("todo" in exp or "subagent_depth" in exp):
+        return True
+    agents = data.get("agents")
+    if isinstance(agents, dict) and any(
+            isinstance(a, dict) and ("system" in a or "steps" in a or "disabled" in a)
+            for a in agents.values()):
+        return True
+    return False
+
+
+def is_native_cli(data):
+    """True when a client settings file uses the native V2 cli.json shape."""
+    if not isinstance(data, dict):
+        return False
+    if "$schema" in data and "cli.json" in str(data["$schema"]):
+        return True
+    theme = data.get("theme")
+    if isinstance(theme, dict):
+        return True
+    if isinstance(data.get("plugins"), list) and any(
+            isinstance(p, dict) or (isinstance(p, str) and (
+                p.startswith("-") or p.startswith(".") or p.startswith("/")
+                or p.startswith("file:") or "@" in p))
+            for p in data["plugins"]):
+        return True
+    return bool({"session", "tabs", "mini", "diffs", "terminal", "leader",
+                 "animations", "highlights", "debug"}.intersection(data))
+
+
+def _permission_rules(value, action, notes, source):
+    """Convert one V1 permission value into a list of V2 rule objects."""
+    action = PERMISSION_ACTION_RENAME.get(action, action)
+    rules = []
+    if isinstance(value, str):
+        rules.append({"action": action, "resource": "*", "effect": value})
+    elif isinstance(value, bool):
+        rules.append({"action": action, "resource": "*",
+                      "effect": "allow" if value else "deny"})
+    elif isinstance(value, dict):
+        for resource, effect in value.items():
+            if isinstance(effect, dict):
+                _note(notes, source,
+                      f"nested rule for '{action}/{resource}' flattened")
+                effect = effect.get("permission") or effect.get("level") or "ask"
+            rules.append({"action": action, "resource": str(resource),
+                          "effect": str(effect)})
+    return rules
+
+
+def _convert_permissions(data, notes):
+    rules = []
+    perm = data.pop("permission", None)
+    if isinstance(perm, str):
+        rules.append({"action": "*", "resource": "*", "effect": perm})
+    elif isinstance(perm, dict):
+        for action, value in perm.items():
+            rules.extend(_permission_rules(value, action, notes, "permission"))
+    elif perm is not None:
+        _note(notes, "permission", "unrecognised value dropped")
+
+    tools = data.pop("tools", None)
+    if isinstance(tools, dict):
+        for action, enabled in tools.items():
+            rules.append({"action": PERMISSION_ACTION_RENAME.get(action, action),
+                          "resource": "*",
+                          "effect": "allow" if enabled else "deny"})
+    elif tools is not None:
+        _note(notes, "tools", "unrecognised value dropped")
+
+    if rules:
+        existing = data.get("permissions")
+        data["permissions"] = (existing + rules) if isinstance(existing, list) else rules
+
+
+def _join_model_variant(model, variant):
+    if isinstance(model, str) and isinstance(variant, str) and variant and "#" not in model:
+        return f"{model}#{variant}"
+    return model
+
+
+def _convert_agents(data, notes):
+    agents = data.pop("agent", None)
+    merged = data.setdefault("agents", {})
+    if isinstance(agents, dict):
+        for name, entry in agents.items():
+            item = deepcopy(entry) if isinstance(entry, dict) else {}
+            if not isinstance(entry, dict):
+                _note(notes, f"agent.{name}", "non-object value dropped")
+            if "prompt" in item:
+                item["system"] = item.pop("prompt")
+            if "disable" in item:
+                item["disabled"] = item.pop("disable")
+            if "maxSteps" in item:
+                item["steps"] = item.pop("maxSteps")
+            if "permission" in item:
+                item["permissions"] = _permission_rules(
+                    item.pop("permission"), "*", notes, f"agent.{name}.permission")
+            if "variant" in item:
+                item["model"] = _join_model_variant(
+                    item.get("model"), item.pop("variant"))
+            if "name" in item:
+                _note(notes, f"agent.{name}.name", "ignored in V2; key is the agent ID")
+                item.pop("name")
+            merged.setdefault(name, {}).update(item)
+
+    modes = data.pop("mode", None)
+    if isinstance(modes, dict):
+        for name, entry in modes.items():
+            item = deepcopy(entry) if isinstance(entry, dict) else {}
+            if isinstance(entry, dict):
+                for v1, v2 in (("prompt", "system"), ("disable", "disabled"),
+                               ("maxSteps", "steps")):
+                    if v1 in item:
+                        item[v2] = item.pop(v1)
+                if "permission" in item:
+                    item["permissions"] = _permission_rules(
+                        item.pop("permission"), "*", notes, f"mode.{name}.permission")
+            item.setdefault("mode", "primary")
+            merged.setdefault(name, {}).update(item)
+    elif modes is not None:
+        _note(notes, "mode", "unrecognised value dropped")
+
+    # small_model was the model of the built-in `title` agent.
+    small = data.pop("small_model", None)
+    if small:
+        title = merged.setdefault("title", {})
+        if isinstance(title, dict):
+            title.setdefault("model", small)
+
+
+def _convert_commands(data, notes):
+    commands = data.pop("command", None)
+    merged = data.setdefault("commands", {})
+    if isinstance(commands, dict):
+        for name, entry in commands.items():
+            item = deepcopy(entry) if isinstance(entry, dict) else {}
+            if "subtask" in item:
+                item["subagent"] = item.pop("subtask")
+            if "variant" in item:
+                item["model"] = _join_model_variant(
+                    item.get("model"), item.pop("variant"))
+            merged.setdefault(name, {}).update(item)
+    elif commands is not None:
+        _note(notes, "command", "unrecognised value dropped")
+
+
+def _convert_model(model, notes, source):
+    item = deepcopy(model) if isinstance(model, dict) else {}
+    if not isinstance(model, dict):
+        _note(notes, source, "non-object model dropped")
+        return None
+    if "id" in item:
+        item["modelID"] = item.pop("id")
+    status = item.get("status")
+    if status == "deprecated":
+        item.pop("status")
+        item["disabled"] = True
+    if "options" in item:
+        item["settings"] = item.pop("options")
+
+    cost = item.get("cost")
+    if isinstance(cost, dict):
+        cost = deepcopy(cost)
+        cache = {}
+        for v1, v2 in (("cache_read", "read"), ("cache_write", "write")):
+            if v1 in cost:
+                cache[v2] = cost.pop(v1)
+        if cache:
+            cost["cache"] = cache
+        item["cost"] = cost
+
+    caps = item.setdefault("capabilities", {})
+    if not isinstance(caps, dict):
+        caps = item["capabilities"] = {}
+    if "tool_call" in item:
+        caps["tools"] = item.pop("tool_call")
+    modalities = item.pop("modalities", None)
+    if isinstance(modalities, dict):
+        for k in ("input", "output"):
+            if k in modalities:
+                caps[k] = modalities[k]
+
+    variants = item.get("variants")
+    if isinstance(variants, dict):
+        out = []
+        for vid, val in variants.items():
+            entry = {"id": vid}
+            if isinstance(val, dict):
+                if set(val) == {"disabled"}:
+                    entry.update(val)
+                else:
+                    entry["settings"] = deepcopy(val)
+            out.append(entry)
+        item["variants"] = out
+
+    for key in IGNORED_MODEL_FIELDS.intersection(item):
+        _note(notes, f"{source}.{key}", "ignored by V2")
+        item.pop(key)
+    if isinstance(item.get("interleaved"), bool):
+        _note(notes, f"{source}.interleaved", "V2 accepts only a string/object")
+        item.pop("interleaved")
+    return item
+
+
+def _convert_providers(data, notes):
+    providers = data.pop("provider", None)
+    merged = data.setdefault("providers", {})
+    if not isinstance(providers, dict):
+        if providers is not None:
+            _note(notes, "provider", "unrecognised value dropped")
+        return
+
+    for raw_id, cfg in providers.items():
+        pid = PROVIDER_ID_RENAME.get(raw_id, raw_id)
+        item = deepcopy(cfg) if isinstance(cfg, dict) else {}
+        if not isinstance(cfg, dict):
+            _note(notes, f"provider.{raw_id}", "non-object value dropped")
+            continue
+
+        npm = item.pop("npm", None)
+        if npm:
+            item["package"] = (npm if npm.startswith("aisdk:")
+                               else "aisdk:" + npm if npm.startswith("@ai-sdk/") else npm)
+        api = item.pop("api", None)
+        options = item.pop("options", None)
+        settings = {}
+        if api:
+            settings["baseURL"] = api
+        if isinstance(options, dict):
+            for key in SETTINGS_KEYS.intersection(options):
+                settings[key] = options.pop(key)
+            if "setCacheKey" in options:
+                item.setdefault("compatibility", {})["supportsPromptCacheKey"] = options.pop("setCacheKey")
+            if options:
+                settings.update(options)
+        if settings:
+            item["settings"] = settings
+        for key in ("id", "whitelist", "blacklist"):
+            if key in item:
+                _note(notes, f"provider.{raw_id}.{key}", "ignored by V2")
+                item.pop(key)
+
+        models = item.get("models")
+        if isinstance(models, dict):
+            converted = {}
+            for mid, model in models.items():
+                new = _convert_model(model, notes, f"provider.{raw_id}.models.{mid}")
+                if new is not None:
+                    converted[mid] = new
+            item["models"] = converted
+        merged.setdefault(pid, {}).update(item)
+
+
+def _convert_mcp(data, notes):
+    mcp = data.pop("mcp", None)
+    if not isinstance(mcp, dict):
+        if mcp is not None:
+            _note(notes, "mcp", "unrecognised value dropped")
+        return
+    servers = mcp.get("servers")
+    servers = deepcopy(servers) if isinstance(servers, dict) else {}
+    out = {"servers": servers}
+
+    exp = data.get("experimental")
+    old_timeout = exp.get("mcp_timeout") if isinstance(exp, dict) else None
+    if old_timeout:
+        _note(notes, "experimental.mcp_timeout", "moved to mcp.timeout")
+
+    for name, value in mcp.items():
+        if name == "servers":
+            continue
+        if name == "timeout":
+            if isinstance(value, dict):
+                out["timeout"] = deepcopy(value)
+            elif isinstance(value, int) and not isinstance(value, bool):
+                out["timeout"] = {"catalog": value, "execution": value}
+            continue
+        if not isinstance(value, dict):
+            _note(notes, f"mcp.{name}", "non-object entry dropped")
+            continue
+        server = deepcopy(value)
+        if "enabled" in server:
+            server["disabled"] = not server.pop("enabled")
+        timeout = server.get("timeout")
+        if isinstance(timeout, int) and not isinstance(timeout, bool):
+            server["timeout"] = {"catalog": timeout, "execution": timeout}
+        for v1, v2 in OAUTH_FIELD_RENAME.items():
+            if v1 in server:
+                server[v2] = server.pop(v1)
+        if "type" not in server and any(k in server for k in ("enabled", "disabled")):
+            _note(notes, f"mcp.{name}", "V1 enabled-only entry has no type; V2 may ignore it")
+        servers.setdefault(name, {}).update(server)
+
+    if isinstance(out.get("timeout"), dict):
+        t = out["timeout"]
+        for key in ("catalog", "execution"):
+            if key not in t and isinstance(old_timeout, int):
+                t[key] = old_timeout
+    data["mcp"] = out
+
+
+def _convert_compaction(data, notes):
+    comp = data.pop("compaction", None)
+    if not isinstance(comp, dict):
+        if comp is not None:
+            _note(notes, "compaction", "unrecognised value dropped")
+        return
+    out = deepcopy(comp)
+    if "preserve_recent_tokens" in out:
+        out.setdefault("keep", {})["tokens"] = out.pop("preserve_recent_tokens")
+    if "reserved" in out:
+        out["buffer"] = out.pop("reserved")
+    for key in ("tail_turns", "prune"):
+        if key in out:
+            _note(notes, f"compaction.{key}", "ignored by V2")
+            out.pop(key)
+    for key, value in comp.items():
+        if key not in ("preserve_recent_tokens", "reserved", "tail_turns", "prune"):
+            out.setdefault(key, value)
+    data["compaction"] = out
+
+
+def _convert_experimental(data, notes):
+    exp = data.get("experimental")
+    if not isinstance(exp, dict):
+        return
+    for key in ("batch_tool", "openTelemetry", "primary_tools", "continue_loop_on_deny"):
+        if key in exp:
+            _note(notes, f"experimental.{key}", "ignored by V2")
+            exp.pop(key)
+    depth = data.pop("subagent_depth", None)
+    if depth is not None:
+        exp.setdefault("subagent_depth", depth)
+    policies = exp.pop("policies", None)
+    if isinstance(policies, list):
+        current = data.get("policies")
+        data["policies"] = (current + policies) if isinstance(current, list) else policies
+        _note(notes, "experimental.policies", "moved to top-level policies")
+
+
+def _convert_provider_filters(data, notes):
+    policies = []
+    enabled = data.pop("enabled_providers", None)
+    disabled = data.pop("disabled_providers", None)
+    if isinstance(enabled, list) and enabled:
+        policies.append({"action": "provider.use", "resource": "*", "effect": "deny"})
+        for name in enabled:
+            policies.append({"action": "provider.use", "resource": str(name), "effect": "allow"})
+        _note(notes, "enabled_providers", "converted to provider.use policies")
+    elif enabled is not None:
+        _note(notes, "enabled_providers", "ignored: expected a list")
+    if isinstance(disabled, list):
+        for name in disabled:
+            policies.append({"action": "provider.use", "resource": str(name), "effect": "deny"})
+        if disabled:
+            _note(notes, "disabled_providers", "converted to provider.use policies")
+    elif disabled is not None:
+        _note(notes, "disabled_providers", "ignored: expected a list")
+    if policies:
+        current = data.get("policies")
+        data["policies"] = (current + policies) if isinstance(current, list) else policies
+
+
+def convert_opencode_v1_to_v2(data):
+    """Return ``(v2_data, notes)`` for a V1 opencode.json object."""
+    if not isinstance(data, dict):
+        raise ValueError("config must be a JSON object")
+    out = deepcopy(data)
+    notes = []
+
+    # Scalars / simple renames.
+    update = out.pop("autoupdate", None)
+    if update is not None:
+        out["update"] = {False: "disable", True: "auto", "notify": "notify"}.get(
+            update, "notify" if isinstance(update, str) else "disable")
+    if "snapshot" in out:
+        out["snapshots"] = out.pop("snapshot")
+    if "attachment" in out:
+        out["media"] = out.pop("attachment")
+    if "reference" in out:
+        out["references"] = out.pop("reference")
+    if "plugin" in out and "plugins" not in out:
+        out["plugins"] = out.pop("plugin")
+    elif "plugin" in out:
+        _note(notes, "plugin", "kept alongside plugins; remove the V1 key manually")
+    skills = out.get("skills")
+    if isinstance(skills, dict):
+        merged = list(skills.get("paths") or []) + list(skills.get("urls") or [])
+        out["skills"] = merged
+    for key in ("logLevel", "server"):
+        if key in out:
+            _note(notes, key, "ignored by V2; use OPENCODE_LOG_LEVEL / service options")
+            out.pop(key)
+
+    _convert_permissions(out, notes)
+    _convert_agents(out, notes)
+    _convert_commands(out, notes)
+    _convert_providers(out, notes)
+    _convert_mcp(out, notes)
+    _convert_compaction(out, notes)
+    _convert_experimental(out, notes)
+    _convert_provider_filters(out, notes)
+    out.setdefault("$schema", CONFIG_V2_SCHEMA)
+    return out, notes
+
+
+def convert_tui_to_cli(data):
+    """Return ``(cli_data, notes)`` for a V1 tui.json object."""
+    if not isinstance(data, dict):
+        raise ValueError("tui config must be a JSON object")
+    out = deepcopy(data)
+    notes = []
+
+    theme = out.pop("theme", None)
+    if isinstance(theme, str) and theme:
+        out["theme"] = {"name": theme}
+    elif isinstance(theme, dict):
+        out["theme"] = theme
+
+    legacy_plugins = out.pop("plugin", None)
+    flags = out.pop("plugin_enabled", None)
+    if legacy_plugins is not None or flags is not None:
+        plugins = []
+        for entry in legacy_plugins or []:
+            if isinstance(entry, list) and len(entry) >= 2 and isinstance(entry[1], dict):
+                plugins.append({"package": entry[0], "options": entry[1]})
+            else:
+                plugins.append(entry)
+        if isinstance(flags, dict):
+            disabled = {name for name, enabled in flags.items() if enabled is False}
+            # Replace a disabled entry in place, then add directives for
+            # built-ins that had no plugin entry of their own.
+            plugins = [("-" + entry if isinstance(entry, str) and entry in disabled
+                        else entry) for entry in plugins]
+            present = {entry[1:] if isinstance(entry, str) and entry.startswith("-")
+                       else (entry.get("package") if isinstance(entry, dict) else entry)
+                       for entry in plugins}
+            for name in sorted(disabled - present):
+                plugins.append("-" + name)
+        if plugins:
+            existing = out.get("plugins")
+            out["plugins"] = (list(existing) + plugins) if isinstance(existing, list) else plugins
+        _note(notes, "plugin/plugin_enabled", "converted to V2 plugins directives")
+
+    if "diff_style" in out:
+        _note(notes, "diff_style", "no direct V2 equivalent; use diffs.view in the CLI tab")
+        out.pop("diff_style")
+    speed = out.pop("scroll_speed", None)
+    accel = out.pop("scroll_acceleration", None)
+    if speed is not None or isinstance(accel, dict):
+        scroll = out.setdefault("scroll", {})
+        if isinstance(scroll, dict):
+            if speed is not None:
+                scroll["speed"] = speed
+            if isinstance(accel, dict) and "enabled" in accel:
+                scroll["acceleration"] = accel["enabled"]
+    timeout = out.pop("leader_timeout", None)
+    if timeout is not None:
+        out.setdefault("leader", {})["timeout"] = timeout
+
+    attention = out.get("attention")
+    if isinstance(attention, dict) and "enabled" in attention:
+        _note(notes, "attention.enabled", "V2 has independent notification/sound switches")
+        attention.pop("enabled")
+    prompt = out.get("prompt")
+    if isinstance(prompt, dict):
+        for key in ("max_height", "max_width"):
+            if key in prompt:
+                _note(notes, f"prompt.{key}", "ignored by V2 cli.json")
+                prompt.pop(key)
+        if not prompt:
+            out.pop("prompt")
+
+    out.setdefault("$schema", CLI_V2_SCHEMA)
+    return out, notes
+
+
+def legacy_findings(data, kind="opencode"):
+    """List ``(key, message)`` pairs for V1 fields still present in *data*."""
+    if not isinstance(data, dict):
+        return []
+    findings = []
+    if kind == "cli":
+        keys = CLI_LEGACY_KEYS - CLI_V2_KEYS
+        for key in sorted(keys.intersection(data)):
+            findings.append((key, "V1 client field; migrate to cli.json V2 shape"))
+        return findings
+
+    for key in sorted(CONFIG_LEGACY_KEYS.intersection(data)):
+        findings.append((key, "V1 field; OpenCode V2 accepts it but native V2 uses a new shape"))
+    mcp = data.get("mcp")
+    if isinstance(mcp, dict) and "servers" not in mcp:
+        findings.append(("mcp", "V1 flat server map; V2 uses mcp.servers"))
+    if isinstance(data.get("permission"), dict):
+        findings.append(("permission", "V1 object; V2 uses an ordered permissions array"))
+    return findings
+
+
+def has_legacy(data, kind="opencode"):
+    return bool(legacy_findings(data, kind))
 # Application settings, theme and undo/redo management
 class SettingsManager:
     """Handle application settings with QSettings"""
@@ -531,19 +1141,23 @@ class ConfigFile:
             ("Global opencode.json", home / ".config" / "opencode" / "opencode.json", "opencode"),
             ("Project opencode.json", (proj_dir / "opencode.json") if (proj_dir / "opencode.json").exists()
              else (cwd / "opencode.json"), "opencode"),
-            ("Global tui.json", home / ".config" / "opencode" / "tui.json", "tui"),
-            ("Project tui.json", (proj_dir / "tui.json") if (proj_dir / "tui.json").exists()
-             else (cwd / "tui.json"), "tui"),
+            # V2 client settings are global-only; project-local tui.json is not migrated.
+            ("Global cli.json (V2)", home / ".config" / "opencode" / "cli.json", "tui"),
+            ("Legacy global tui.json (read-only)", home / ".config" / "opencode" / "tui.json", "tui"),
         ]
         return [(label, p, kind) for label, p, kind in candidates]
 
     @staticmethod
     def kind_for(path: Path) -> str:
-        """Determine config kind from path"""
+        """Determine config kind from path.
+
+        V2 renamed the terminal client file to cli.json; the internal kind stays
+        ``tui`` so undo/dirty/raw plumbing remains backwards compatible.
+        """
         name = path.name.lower()
-        if name == "opencode.json":
+        if name in ("opencode.json", "opencode.jsonc"):
             return "opencode"
-        if name == "tui.json":
+        if name in ("cli.json", "tui.json", "tui.jsonc"):
             return "tui"
         return "generic"
 
@@ -612,7 +1226,7 @@ class ConfigFile:
     def _prune_provider_trash(self, data: dict):
         """Drop trash entries for providers present in the just-saved file
         (restored, or re-added). Best-effort: never changes the save result."""
-        present = section(data, "provider").keys()
+        present = set(section(data, "providers")) | set(section(data, "provider"))
         if not present:
             return
         try:
@@ -640,9 +1254,14 @@ class Validator:
         self.last_fetch_attempt = {}  # kind -> timestamp of last fetch attempt
 
     def _schema_source(self, kind: str) -> Tuple[str, Path]:
-        """Return (url, cache_path) for the given config kind."""
-        if kind == "tui":
-            return TUI_SCHEMA_URL, TUI_SCHEMA_CACHE
+        """Return (url, cache_path) for the given config kind.
+
+        OpenCode V2 publishes two schemas: opencode.json (server/project) and
+        cli.json (terminal client).  Both draft 2020-12; the legacy V1 tui.json
+        URL is kept as a kind alias for older callers.
+        """
+        if kind in ("tui", "cli"):
+            return CLI_SCHEMA_URL, CLI_SCHEMA_CACHE
         return SCHEMA_URL, SCHEMA_CACHE
 
     def _load_schema(self, kind: str = "opencode") -> Optional[dict]:
@@ -737,17 +1356,24 @@ class Validator:
             return False, ["Root must be a JSON object."], []
 
         if known_keys is None:
-            known_keys = OPENCODE_KEYS if kind in ("opencode", "generic") else TUI_KEYS
+            known_keys = (CLI_KEYS if kind in ("tui", "cli")
+                          else OPENCODE_V2_KEYS if kind in ("opencode", "generic")
+                          else OPENCODE_KEYS)
         hard_ok, hard = self._basic_checks(data, known_keys)
         if not hard_ok:
             return False, hard, []
 
         warnings: List[str] = []
+        findings_kind = "cli" if kind in ("tui", "cli") else "opencode"
+        for key, message in legacy_findings(data, findings_kind):
+            warnings.append(f"V1 field '{key}': {message}")
         if HAVE_JSONSCHEMA:
             schema = self._load_schema(kind)
             if schema is not None:
                 try:
-                    for e in jsonschema.Draft7Validator(schema).iter_errors(data):
+                    validator_cls = getattr(jsonschema, "Draft202012Validator",
+                                            jsonschema.Draft7Validator)
+                    for e in validator_cls(schema).iter_errors(data):
                         warnings.append(f"schema: {e.message} (path: {_path_of(e)})")
                 except Exception as ex:
                     warnings.append(f"schema error: {ex}")
@@ -1126,6 +1752,9 @@ def parse_mcp_import(obj: dict) -> dict:
         obj = obj["mcpServers"]
     elif isinstance(obj, dict) and isinstance(obj.get("mcp"), dict) and obj["mcp"]:
         obj = obj["mcp"]
+    # V2 wraps servers under mcp.servers.
+    if isinstance(obj, dict) and isinstance(obj.get("servers"), dict) and obj["servers"]:
+        obj = obj["servers"]
 
     if isinstance(obj, dict) and obj and all(isinstance(v, dict) for v in obj.values()):
         converted = {}
@@ -1658,11 +2287,11 @@ def _merge_model_spec(existing, catalog_spec: dict, overwrite: bool) -> dict:
 SPEC_ALIASES = {
     "context": ["limit.context", "context_window", "max_input_tokens", "context_length"],
     "output": ["limit.output", "max_output_tokens", "output_tokens", "max_tokens"],
-    "modalities": ["modalities", "input_modalities", "supported_media"],
+    "modalities": ["capabilities", "modalities", "input_modalities", "supported_media"],
     "cost_in": ["cost.input", "cost_in", "input_cost"],
     "cost_out": ["cost.output", "cost_out", "output_cost"],
-    "cost_cache_read": ["cost.cache_read", "cache_read"],
-    "cost_cache_write": ["cost.cache_write", "cache_write"],
+    "cost_cache_read": ["cost.cache.read", "cost.cache_read", "cache_read"],
+    "cost_cache_write": ["cost.cache.write", "cost.cache_write", "cache_write"],
 }
 
 
@@ -1757,9 +2386,11 @@ class ModelFormat:
 
         mods = _parse_modalities(spec)
 
-        attachment = _as_bool(spec.get("attachment"))
-        reasoning = _as_bool(spec.get("reasoning"))
-        tools = _as_bool(spec.get("tool_call") or spec.get("tools"))
+        caps = spec.get("capabilities") if isinstance(spec.get("capabilities"), dict) else {}
+        attachment = _as_bool(spec.get("attachment")) or (
+            "image" in (caps.get("input") or []))
+        reasoning = _as_bool(spec.get("reasoning")) or _as_bool(caps.get("reasoning"))
+        tools = _as_bool(spec.get("tool_call") or spec.get("tools") or caps.get("tools"))
         temperature = _as_bool(spec.get("temperature"))
 
         cost_in = _first_value(spec, SPEC_ALIASES["cost_in"])
@@ -1915,25 +2546,27 @@ def build_spec_from_format(fmt: ModelFormat, model_id: Optional[str] = None) -> 
         cost["input"] = fmt.cost_in
     if fmt.cost_out is not None:
         cost["output"] = fmt.cost_out
-    if fmt.cost_cache_read is not None:
-        cost["cache_read"] = fmt.cost_cache_read
-    if fmt.cost_cache_write is not None:
-        cost["cache_write"] = fmt.cost_cache_write
+    # V2 nests cache costs under `cache` and modalities under `capabilities`.
+    if fmt.cost_cache_read is not None or fmt.cost_cache_write is not None:
+        cache = {}
+        if fmt.cost_cache_read is not None:
+            cache["read"] = fmt.cost_cache_read
+        if fmt.cost_cache_write is not None:
+            cache["write"] = fmt.cost_cache_write
+        cost["cache"] = cache
     if cost:
         spec["cost"] = cost
 
     if not fmt.modalities.inferred:
-        spec["modalities"] = {
+        spec.setdefault("capabilities", {}).update({
             "input": list(fmt.modalities.input_mods),
             "output": list(fmt.modalities.output_mods),
-        }
+        })
 
-    if fmt.attachment:
-        spec["attachment"] = True
     if fmt.reasoning:
-        spec["reasoning"] = True
+        spec.setdefault("capabilities", {})["reasoning"] = True
     if fmt.tools:
-        spec["tool_call"] = True
+        spec.setdefault("capabilities", {})["tools"] = True
     if fmt.temperature:
         spec["temperature"] = True
     return spec
@@ -2400,7 +3033,8 @@ def apply_fetched_provider(providers, key, selected, base_url="", api_key="",
     """
     prov = providers.get(key)
     if not isinstance(prov, dict):
-        prov = {"npm": npm, "name": key, "models": {}}
+        package = ("aisdk:" + npm) if npm.startswith("@ai-sdk/") else npm
+        prov = {"package": package, "name": key, "models": {}}
         providers[key] = prov
     if not isinstance(prov.get("models"), dict):
         prov["models"] = {}
@@ -2410,7 +3044,10 @@ def apply_fetched_provider(providers, key, selected, base_url="", api_key="",
             kept.append(mid)
         else:
             added.append(mid)
-        prov["models"].setdefault(mid, dict(spec))
+        item = dict(spec)
+        if "id" in item:
+            item["modelID"] = item.pop("id")
+        prov["models"].setdefault(mid, item)
     removed = []
     if remove_missing:
         for mid in sorted(prov["models"]):
@@ -2418,10 +3055,11 @@ def apply_fetched_provider(providers, key, selected, base_url="", api_key="",
                 del prov["models"][mid]
                 removed.append(mid)
     if base_url or (save_api_key and api_key):
-        opts = prov.get("options")
+        opts = prov.get("settings")
         if not isinstance(opts, dict):
-            opts = {}
-            prov["options"] = opts
+            opts = dict(prov.get("options")) if isinstance(prov.get("options"), dict) else {}
+            prov["settings"] = opts
+            prov.pop("options", None)
         if base_url:
             opts["baseURL"] = base_url
         if save_api_key and api_key:
@@ -3146,6 +3784,15 @@ def detect_config_format(data: dict) -> str:
     if data.get("format") == "omp/v1" or ("$schema" in data and "omp" in str(data["$schema"])):
         return "omp"
 
+    # Native V2 markers must win over overlapping OpenClaude settings keys
+    # (both formats use `permissions` and `model`).
+    if is_native_cli(data):
+        return "cli_v2"
+    if is_native_v2(data):
+        return "opencode_v2"
+    if "$schema" in data and "cli.json" in str(data["$schema"]):
+        return "cli_v2"
+
     # opencode.json (and tui.json) markers win over the OpenClaude settings keys,
     # which overlap (env, model, ...) with other formats.
     if "provider" in data or "tui" in data or "plugin" in data or "mcp" in data:
@@ -3508,6 +4155,20 @@ def extract_external_mcp_servers(raw_data: dict) -> dict:
         if isinstance(v, dict) and ("command" in v or "url" in v or "type" in v):
             likely_mcp[k] = v
     return likely_mcp
+
+
+# ---------------------------------------------------------------------------
+# OpenCode V1 -> native V2 conversion
+# ---------------------------------------------------------------------------
+
+def opencode_to_v2(data: dict):
+    """Convert a V1 opencode.json object to native V2; returns (data, notes)."""
+    return convert_opencode_v1_to_v2(data)
+
+
+def tui_to_cli(data: dict):
+    """Convert a V1 tui.json object to native V2 cli.json; returns (data, notes)."""
+    return convert_tui_to_cli(data)
 # Agent adapter spec + registry.
 #
 # An AdapterSpec describes ONE agent CLI's config surface (file locations,
@@ -4180,7 +4841,7 @@ class ModelsManagerDialog(QDialog):
         self.provider_cfg = provider_cfg
         self.models = dict(provider_cfg.get("models", {})) if isinstance(provider_cfg.get("models"), dict) else {}
         # Options staged by a Fetch from API, committed only on accept.
-        self._pending_options = None
+        self._pending_settings = None
         self.setWindowTitle(f"Models - {provider_key}")
         self.resize(900, 600)
 
@@ -4238,13 +4899,15 @@ class ModelsManagerDialog(QDialog):
         self._update_table()
 
     def accept(self):
-        """Commit the working copy: models plus any staged endpoint options."""
-        if self._pending_options is not None:
-            if self._pending_options:
-                self.provider_cfg["options"] = copy.deepcopy(self._pending_options)
-            else:
+        """Commit the working copy: models plus any staged V2 provider settings."""
+        if self._pending_settings is not None:
+            if self._pending_settings:
+                self.provider_cfg["settings"] = copy.deepcopy(self._pending_settings)
                 self.provider_cfg.pop("options", None)
-            self._pending_options = None
+            else:
+                self.provider_cfg.pop("settings", None)
+                self.provider_cfg.pop("options", None)
+            self._pending_settings = None
         super().accept()
 
     def _fetch_from_api(self):
@@ -4300,7 +4963,7 @@ class ModelsManagerDialog(QDialog):
 
         # The endpoint config is staged on the dialog and committed in accept();
         # until then the live provider is untouched, so Cancel reverts it all.
-        self._pending_options = copy.deepcopy(prov.get("options", {}))
+        self._pending_settings = copy.deepcopy(prov.get("settings", prov.get("options", {})))
         self.models = dict(prov["models"])
         self._update_table()
 
@@ -7432,6 +8095,7 @@ class CrossConfigConverterDialog(QDialog):
         src_top = QHBoxLayout()
         self.src_type_combo = QComboBox()
         self.src_type_combo.addItem("Current Active OpenCode Config", "active_opencode")
+        self.src_type_combo.addItem("Current Active CLI Config (cli.json)", "active_cli")
         self.src_type_combo.addItem("Current Active OpenClaude Config", "active_openclaude")
         self.src_type_combo.addItem("Load from File...", "file")
         self.src_type_combo.addItem("Paste Custom JSON", "custom")
@@ -7481,6 +8145,8 @@ class CrossConfigConverterDialog(QDialog):
 
         self.tgt_format_combo = QComboBox()
         self.tgt_format_combo.addItem("OpenCode Config (opencode.json)", "opencode")
+        self.tgt_format_combo.addItem("OpenCode V2 Native (opencode.json)", "opencode_v2")
+        self.tgt_format_combo.addItem("OpenCode V2 CLI (cli.json)", "cli_v2")
         self.tgt_format_combo.addItem("OpenClaude Global (~/.openclaude.json / .mcp.json)", "openclaude_global")
         self.tgt_format_combo.addItem("OpenClaude Settings (settings.json)", "openclaude_settings")
         self.tgt_format_combo.addItem("OMP v1 Universal Bundle (omp.json)", "omp")
@@ -7543,6 +8209,11 @@ class CrossConfigConverterDialog(QDialog):
                 self.src_editor.setPlainText(json.dumps(self.source_data, indent=2, ensure_ascii=False))
             else:
                 self.src_editor.setPlainText("{\n  \"provider\": {}\n}")
+        elif src_type == "active_cli":
+            cfg = getattr(self.app_context, "cfg_tui", None) if self.app_context else None
+            data = dict(cfg.data) if cfg and isinstance(cfg.data, dict) else {}
+            self.source_data = data
+            self.src_editor.setPlainText(json.dumps(data, indent=2, ensure_ascii=False))
         elif src_type == "active_openclaude":
             layered = getattr(self.app_context, "oc_layered", None) if self.app_context else None
             if layered is not None:
@@ -7620,6 +8291,32 @@ class CrossConfigConverterDialog(QDialog):
         target_fmt = self.tgt_format_combo.currentData()
         comps = self._get_selected_components()
         src_fmt = detect_config_format(self.source_data)
+
+        # Native V2 conversion is field-level (not via the OMP intermediate,
+        # which intentionally drops fields the other agents do not have).
+        if target_fmt in ("opencode_v2", "cli_v2"):
+            if target_fmt == "opencode_v2":
+                source = self.source_data
+                if src_fmt == "cli_v2":
+                    self.converted_data, notes = {}, []
+                    self.unmapped_keys = ["cli.json cannot be converted to opencode.json"]
+                elif src_fmt == "omp":
+                    source = import_from_omp(self.source_data, "opencode", comps)
+                    self.converted_data, notes = opencode_to_v2(source)
+                else:
+                    self.converted_data, notes = opencode_to_v2(source)
+            else:
+                if src_fmt == "cli_v2":
+                    self.converted_data, notes = self.source_data, []
+                else:
+                    self.converted_data, notes = tui_to_cli(self.source_data)
+            self.unmapped_keys = [n for n in notes if "ignored" in n]
+            self.unmapped_label.setText(
+                "Migration notes: " + "; ".join(notes) if notes else "")
+            self.unmapped_label.setVisible(bool(notes))
+            self.out_editor.setPlainText(
+                json.dumps(self.converted_data, indent=2, ensure_ascii=False))
+            return
 
         # 1. Normalize source to OMP bundle first as intermediate universal format
         if src_fmt == "omp":
@@ -7716,12 +8413,14 @@ class CrossConfigConverterDialog(QDialog):
         # Apply merges into in-memory data (or writes straight to disk for OpenClaude) and
         # then reloads the tabs. Any pending form/Raw edit lives only in the tab widgets
         # until Save, so refresh would silently drop it. Settle those edits first.
-        if target_fmt == "opencode":
+        if target_fmt in ("opencode", "opencode_v2"):
             unsaved = (
                 bool(getattr(self.app_context, "dirty_oc", False))
                 or bool(getattr(self.app_context, "dirty_tui", False))
                 or bool(getattr(getattr(self.app_context, "tab_raw", None), "_modified", False))
             )
+        elif target_fmt == "cli_v2":
+            unsaved = bool(getattr(self.app_context, "dirty_tui", False))
         else:
             unsaved = (
                 bool(getattr(self.app_context, "oc_form_dirty", False))
@@ -7733,6 +8432,24 @@ class CrossConfigConverterDialog(QDialog):
                 return
             if action == "save":
                 self.app_context._save()
+
+        if target_fmt in ("opencode_v2", "cli_v2"):
+            cfg = (self.app_context.cfg if target_fmt == "opencode_v2"
+                   else getattr(self.app_context, "cfg_tui", None))
+            if cfg is None:
+                QMessageBox.information(self, "Format Mismatch",
+                                        "No matching config is currently open.")
+                return
+            if not _confirm(self, "Apply Config",
+                            f"Merge converted V2 settings into the active {target_fmt} config?"):
+                return
+            self.app_context.snapshot_state("opencode" if target_fmt == "opencode_v2" else "tui")
+            cfg.data = deep_merge(cfg.data, copy.deepcopy(self.converted_data))
+            self.app_context.mark_dirty("opencode" if target_fmt == "opencode_v2" else "tui")
+            self.app_context.refresh_tabs()
+            QMessageBox.information(self, "Success", "Applied native V2 configuration.")
+            self.accept()
+            return
 
         if target_fmt == "opencode" and getattr(self.app_context, "cfg", None):
             if not _confirm(self, "Apply Config", "Merge converted settings into current OpenCode configuration?"):
@@ -7814,6 +8531,166 @@ def match_models_against_catalog(key, models_dict, catalog, reference_provider=N
     return entries, ambiguous_data, fallback_data
 
 
+class ProviderSettingsDialog(QDialog):
+    """Form editor for V2 provider `settings`.
+
+    Common fields (baseURL / apiKey / timeouts) are plain inputs; the eye button
+    on apiKey keeps secrets off screen. Keys this editor does not model are kept
+    verbatim in the "Other settings" JSON box so nothing is lost on Save.
+    """
+
+    FORM_KEYS = {
+        "baseURL", "apiKey", "enterpriseUrl", "timeout", "headerTimeout",
+        "chunkTimeout", "headers", "body",
+    }
+
+    def __init__(self, parent=None, name="", settings=None):
+        super().__init__(parent)
+        self.setWindowTitle(f"Provider Settings - {name}" if name else "Provider Settings")
+        self.setMinimumWidth(520)
+        settings = dict(settings) if isinstance(settings, dict) else {}
+        self._timeouts = {}
+
+        form = QFormLayout(self)
+        form.addRow(QLabel(
+            "V2 provider settings. API keys are masked; click the eye to reveal."))
+
+        self.base_edit = MaskedLineEdit(settings.get("baseURL", ""), self,
+                                        field_name="baseURL",
+                                        placeholder="https://api.example.com/v1")
+        form.addRow("Base URL", self.base_edit)
+
+        self.apikey_edit = MaskedLineEdit(settings.get("apiKey", ""), self,
+                                          field_name="apiKey", secret=True,
+                                          placeholder="{env:OPENAI_API_KEY}")
+        form.addRow("API key", self.apikey_edit)
+
+        self.enterprise_edit = MaskedLineEdit(settings.get("enterpriseUrl", ""), self,
+                                              field_name="enterpriseUrl")
+        form.addRow("Enterprise URL (GitHub)", self.enterprise_edit)
+
+        for label, key in (("Request timeout", "timeout"),
+                           ("Header timeout", "headerTimeout"),
+                           ("Stream chunk timeout", "chunkTimeout")):
+            row = QWidget(self)
+            lay = QHBoxLayout(row)
+            lay.setContentsMargins(0, 0, 0, 0)
+            spin = QSpinBox()
+            spin.setRange(0, 2**31 - 1)
+            spin.setSpecialValueText("(unset)")
+            value = settings.get(key)
+            if isinstance(value, int) and not isinstance(value, bool):
+                spin.setValue(value)
+            lay.addWidget(spin, 1)
+            off = QCheckBox("no timeout (false)")
+            off.setChecked(value is False)
+            lay.addWidget(off)
+            form.addRow(label, row)
+            self._timeouts[key] = (spin, off)
+
+        self.other_editor = QPlainTextEdit(self)
+        self.other_editor.setMaximumHeight(120)
+        self.other_editor.setPlaceholderText('{"customOption": 123}')
+        leftover = {k: v for k, v in settings.items() if k not in self.FORM_KEYS}
+        if leftover:
+            self.other_editor.setPlainText(
+                json.dumps(leftover, indent=2, ensure_ascii=False))
+        form.addRow("Other settings (JSON)", self.other_editor)
+
+        helpers = QHBoxLayout()
+        load_btn = QPushButton("Load from file...")
+        load_btn.clicked.connect(self._load_file)
+        paste_btn = QPushButton("Paste from clipboard")
+        paste_btn.clicked.connect(self._paste)
+        helpers.addWidget(load_btn)
+        helpers.addWidget(paste_btn)
+        helpers.addStretch(1)
+        form.addRow("", self._wrap(helpers))
+
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.accepted.connect(self._try_accept)
+        buttons.rejected.connect(self.reject)
+        form.addRow(buttons)
+
+    @staticmethod
+    def _wrap(layout):
+        w = QWidget()
+        w.setLayout(layout)
+        return w
+
+    def _load_file(self):
+        path, _ = QFileDialog.getOpenFileName(self, "Load Settings", "",
+                                              "JSON files (*.json);;All files (*)")
+        if not path:
+            return
+        try:
+            data = json.loads(Path(path).read_text(encoding="utf-8-sig"))
+            if not isinstance(data, dict):
+                raise ValueError("Settings must be a JSON object")
+            self._apply(data)
+        except (OSError, ValueError, json.JSONDecodeError) as e:
+            QMessageBox.warning(self, "Load Error", str(e))
+
+    def _paste(self):
+        text = QApplication.clipboard().text()
+        try:
+            data = json.loads(text)
+            if not isinstance(data, dict):
+                raise ValueError("Settings must be a JSON object")
+            self._apply(data)
+        except (ValueError, json.JSONDecodeError) as e:
+            QMessageBox.warning(self, "Paste Error", str(e))
+
+    def _apply(self, data):
+        """Fill the form from a settings dict (used by Load / Paste)."""
+        self.base_edit.set_value(data.get("baseURL", ""))
+        self.apikey_edit.set_value(data.get("apiKey", ""))
+        self.enterprise_edit.set_value(data.get("enterpriseUrl", ""))
+        for key, (spin, off) in self._timeouts.items():
+            value = data.get(key)
+            off.setChecked(value is False)
+            spin.setValue(value if isinstance(value, int) and not isinstance(value, bool) else 0)
+        leftover = {k: v for k, v in data.items() if k not in self.FORM_KEYS}
+        self.other_editor.setPlainText(
+            json.dumps(leftover, indent=2, ensure_ascii=False) if leftover else "")
+
+    def values(self):
+        out = {}
+        for key, edit in (("baseURL", self.base_edit),
+                          ("apiKey", self.apikey_edit),
+                          ("enterpriseUrl", self.enterprise_edit)):
+            value = edit.value().strip()
+            if value:
+                out[key] = value
+        for key, (spin, off) in self._timeouts.items():
+            if off.isChecked():
+                out[key] = False
+            elif spin.value():
+                out[key] = spin.value()
+        text = self.other_editor.toPlainText().strip()
+        if text:
+            try:
+                extra = json.loads(text)
+            except json.JSONDecodeError as e:
+                QMessageBox.warning(self, "Invalid JSON", f"Other settings: {e}")
+                return None
+            if not isinstance(extra, dict):
+                QMessageBox.warning(self, "Invalid JSON", "Other settings must be an object")
+                return None
+            for key, value in extra.items():
+                if key in self.FORM_KEYS:
+                    QMessageBox.warning(
+                        self, "Duplicate key",
+                        f"'{key}' is already edited in the form; remove it from Other settings.")
+                    return None
+                out[key] = value
+        return out
+
+    def _try_accept(self):
+        if self.values() is not None:
+            self.accept()
+
+
 # Providers tab
 class ProvidersTab(QWidget):
     """Providers tab: search, inline edits, soft delete via the trash file."""
@@ -7855,7 +8732,7 @@ class ProvidersTab(QWidget):
         self.table = QTableWidget()
         self.table.setColumnCount(5)
         self.table.setHorizontalHeaderLabels([
-            "Provider", "npm", "Name", "Models / Options", "Actions"
+            "Provider", "package", "Name", "Models / Settings", "Actions"
         ])
         self.table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
         self.table.setSelectionBehavior(QTableWidget.SelectRows)
@@ -7870,7 +8747,21 @@ class ProvidersTab(QWidget):
 
     # --- data helpers ---
     def _providers(self) -> dict:
-        return section(self.app.cfg.data, "provider") if self.app.cfg else {}
+        """V2 provider map; V1 `provider` is read-only."""
+        if not self.app.cfg:
+            return {}
+        data = self.app.cfg.data
+        current = data.get("providers")
+        return current if isinstance(current, dict) else section(data, "provider")
+
+    def _v2_providers(self) -> dict:
+        """Ensure and return the native V2 `providers` map."""
+        if not self.app.cfg:
+            return {}
+        current = self.app.cfg.data.get("providers")
+        if not isinstance(current, dict):
+            current = self.app.cfg.data["providers"] = {}
+        return current
 
     def _cfg_path(self):
         """Path of the loaded config file; None (no file) means no trash."""
@@ -7894,13 +8785,14 @@ class ProvidersTab(QWidget):
         if not isinstance(cfg, dict):
             return False
         return any(isinstance(cfg.get(f), str) and text in cfg[f].lower()
-                   for f in ("npm", "name"))
+                   for f in ("package", "name"))
 
     @staticmethod
     def _summary(cfg) -> str:
         cfg = cfg if isinstance(cfg, dict) else {}
         n_models = len(cfg["models"]) if isinstance(cfg.get("models"), dict) else 0
-        base_url = cfg["options"].get("baseURL", "") if isinstance(cfg.get("options"), dict) else ""
+        settings = cfg.get("settings")
+        base_url = (settings or cfg.get("options", {})).get("baseURL", "") if isinstance(settings, dict) or isinstance(cfg.get("options"), dict) else ""
         return f"{n_models} models  {base_url}"
 
     def _filter_providers(self, text: str = ""):
@@ -7943,9 +8835,9 @@ class ProvidersTab(QWidget):
         cfg = cfg if valid else {}
         self.table.setItem(row, 0, QTableWidgetItem(key))
 
-        npm_edit = MaskedLineEdit(cfg.get("npm", ""), field_name="npm")
+        npm_edit = MaskedLineEdit(cfg.get("package", cfg.get("npm", "")), field_name="package")
         npm_edit.edit.editingFinished.connect(
-            lambda r=row, w=npm_edit: self._commit_inline(r, "npm", w))
+            lambda r=row, w=npm_edit: self._commit_inline(r, "package", w))
         npm_edit.setEnabled(valid)
         self.table.setCellWidget(row, 1, npm_edit)
 
@@ -7962,7 +8854,7 @@ class ProvidersTab(QWidget):
         summary.setToolTip(self._tooltip_json(cfg))
         cell_layout.addWidget(summary, 1)
         # Buttons resolve the key at click time: the key cell renames in place.
-        for text, slot in (("Models...", self._edit_models), ("Options...", self._edit_options)):
+        for text, slot in (("Models...", self._edit_models), ("Settings...", self._edit_options)):
             btn = QPushButton(text)
             btn.clicked.connect(lambda _, r=row, s=slot: s(self._row_key(r)))
             btn.setEnabled(valid)
@@ -7987,17 +8879,20 @@ class ProvidersTab(QWidget):
         if not isinstance(cfg, dict):
             return ""
         shown = dict(cfg)
-        options = shown.get("options")
+        options = shown.get("settings", shown.get("options"))
         if isinstance(options, dict) and options.get("apiKey"):
             options = dict(options)
             options["apiKey"] = _mask(str(options["apiKey"]))
-            shown["options"] = options
+            if isinstance(shown.get("settings"), dict):
+                shown["settings"] = options
+            else:
+                shown["options"] = options
         return json.dumps(shown, ensure_ascii=False, indent=2)[:4000]
 
     def _fill_trash_row(self, row, key, entry):
         """Display-only row for a deleted provider: Restore / Delete permanently."""
         cfg = entry if isinstance(entry, dict) else {}
-        for col, text in enumerate((key, cfg.get("npm", ""), cfg.get("name", ""),
+        for col, text in enumerate((key, cfg.get("package", cfg.get("npm", "")), cfg.get("name", ""),
                                     self._summary(cfg))):
             item = QTableWidgetItem(str(text))
             item.setFlags(item.flags() & ~Qt.ItemIsEditable)
@@ -8058,7 +8953,7 @@ class ProvidersTab(QWidget):
         self.app.mark_dirty()
         self._update_status()
 
-    _FIELD_COL = {"npm": 1, "name": 2}
+    _FIELD_COL = {"package": 1, "name": 2}
 
     def _commit_inline(self, row, field, widget):
         """Write-through for the npm/name cells so a table rebuild (search,
@@ -8082,7 +8977,7 @@ class ProvidersTab(QWidget):
 
     @staticmethod
     def _apply_field(prov: dict, field: str, value: str):
-        """Set the field, or drop it when empty (never writes "npm": "")."""
+        """Set the field, or drop it when empty (never writes "package": "")."""
         if value:
             prov[field] = value
         else:
@@ -8103,14 +8998,14 @@ class ProvidersTab(QWidget):
             return
 
         name = name.strip()
-        providers = self.app.cfg.data.setdefault("provider", {})
+        providers = self._v2_providers()
 
         if name in providers:
             QMessageBox.warning(self, "Error", f"Provider '{name}' already exists")
             return
 
         providers[name] = {
-            "npm": "@ai-sdk/openai",
+            "package": "aisdk:@ai-sdk/openai",
             "name": name,
             "models": {}
         }
@@ -8164,7 +9059,7 @@ class ProvidersTab(QWidget):
         row = self._row_of(name)
         if isinstance(entry, dict) and row is not None:
             # Include inline edits that haven't been committed yet.
-            for fld, widget in zip(("npm", "name"), self.rows[row][1:]):
+            for fld, widget in zip(("package", "name"), self.rows[row][1:]):
                 if self._differs(entry, fld, widget.value()):
                     self._apply_field(entry, fld, widget.value())
         path = self._cfg_path()
@@ -8193,7 +9088,7 @@ class ProvidersTab(QWidget):
                                 f"'{name}' is no longer in the trash file")
             self.refresh()
             return
-        providers = self.app.cfg.data.setdefault("provider", {})
+        providers = self._v2_providers()
         if not isinstance(providers, dict):
             QMessageBox.warning(self, "Restore Provider",
                                 "The config's 'provider' value is not an object; fix it in Raw JSON")
@@ -8242,7 +9137,7 @@ class ProvidersTab(QWidget):
             QMessageBox.warning(self, "Import Error", str(e))
             return
 
-        providers = self.app.cfg.data.setdefault("provider", {})
+        providers = self._v2_providers()
         added = 0
         updated = 0
 
@@ -8278,7 +9173,7 @@ class ProvidersTab(QWidget):
 
         # Fill the dialog's reference-provider combo (silently loads bundled catalog).
         try_load_bundled_catalog(self.app.model_catalog)
-        providers = self.app.cfg.data.setdefault("provider", {})
+        providers = self._v2_providers()
         dlg = FetchProviderModelsDialog(self, catalog=self.app.model_catalog,
                                         providers=providers)
         if dlg.exec() != QDialog.Accepted:
@@ -8427,7 +9322,7 @@ class ProvidersTab(QWidget):
         if not path:
             return
 
-        providers = section(self.app.cfg.data, "provider")
+        providers = self._providers()
         if not providers:
             QMessageBox.information(self, "Export", "No providers to export")
             return
@@ -8442,7 +9337,7 @@ class ProvidersTab(QWidget):
     def _edit_models(self, name: str):
         """Edit models for provider"""
         self.app.snapshot_state()
-        providers = section(self.app.cfg.data, "provider")
+        providers = self._providers()
         if name not in providers:
             return
 
@@ -8455,31 +9350,24 @@ class ProvidersTab(QWidget):
     def _edit_options(self, name: str):
         """Edit options for provider"""
         self.app.snapshot_state()
-        providers = section(self.app.cfg.data, "provider")
+        providers = self._providers()
         if name not in providers:
             return
 
-        current = providers[name].get("options", {})
-        dlg = JsonImportDialog(
-            self, f"Options - {name}",
-            "Edit provider options (baseURL, headers, etc.)"
-        )
-        dlg.editor.setPlainText(json.dumps(current, indent=2, ensure_ascii=False))
-
+        current = providers[name].get("settings", providers[name].get("options", {}))
+        dlg = ProviderSettingsDialog(self, name, current)
         if dlg.exec() == QDialog.Accepted:
-            try:
-                options = json.loads(dlg.editor.toPlainText())
-                if not isinstance(options, dict):
-                    raise ValueError("Options must be a JSON object")
-                providers[name]["options"] = options
-                self.app.mark_dirty()
-                self.refresh()
-            except (json.JSONDecodeError, ValueError) as e:
-                QMessageBox.warning(self, "Error", str(e))
+            settings = dlg.values()
+            if settings is None:
+                return
+            providers[name]["settings"] = settings
+            providers[name].pop("options", None)
+            self.app.mark_dirty()
+            self.refresh()
 
     def _health_check_providers(self):
         """Run connectivity and health check for configured providers"""
-        providers = section(self.app.cfg.data, "provider") if self.app.cfg else {}
+        providers = self._providers() if self.app.cfg else {}
         # Project-scoped {file:...} API keys resolve against the config's dir.
         cfg_path = str(self.app.cfg.path) if self.app.cfg else ""
         dlg = ProviderHealthCheckDialog(self, providers=providers, config_path=cfg_path)
@@ -8490,7 +9378,7 @@ class ProvidersTab(QWidget):
         shortcut). Committed edits and renames already live in cfg.data
         (write-through), so untouched fields keep whatever `data` holds (incl.
         Raw JSON edits) and providers missing from `data` are never recreated."""
-        providers = data.get("provider")
+        providers = data.get("providers", data.get("provider"))
         if not isinstance(providers, dict):
             return
         cfg_providers = self._providers()
@@ -8500,7 +9388,7 @@ class ProvidersTab(QWidget):
                 continue    # removed (e.g. in Raw JSON) or malformed: never resurrect
             base = cfg_providers.get(key)
             base = base if isinstance(base, dict) else {}
-            for fld, widget in (("npm", npm_edit), ("name", name_edit)):
+            for fld, widget in (("package", npm_edit), ("name", name_edit)):
                 if self._differs(base, fld, widget.value()):
                     self._apply_field(prov, fld, widget.value())
 # MCP servers tab
@@ -8516,6 +9404,24 @@ def _mcp_matches(cfg, text: str) -> bool:
     if isinstance(cfg.get("command"), list):
         return any(text in str(c).lower() for c in cfg["command"])
     return False
+
+
+def _v2_server(entry):
+    """Normalize an imported/template server entry to the V2 shape."""
+    if not isinstance(entry, dict):
+        return entry
+    server = dict(entry)
+    if "enabled" in server:
+        server["disabled"] = not server.pop("enabled")
+    timeout = server.get("timeout")
+    if isinstance(timeout, int) and not isinstance(timeout, bool):
+        server["timeout"] = {"catalog": timeout, "execution": timeout}
+    for v1, v2 in (("clientId", "client_id"), ("clientSecret", "client_secret"),
+                   ("callbackPort", "callback_port"), ("redirectUri", "redirect_uri")):
+        if v1 in server:
+            server[v2] = server.pop(v1)
+    return server
+
 
 class MCPHeadersDialog(QDialog):
     """Edit the `headers` map (name -> value) of a remote MCP server.
@@ -8641,6 +9547,38 @@ class McpTab(QWidget):
         self.status_label = QLabel()
         layout.addWidget(self.status_label)
 
+    def _servers(self) -> dict:
+        """Server map: V2 ``mcp.servers`` or a V1 flat map (read-only)."""
+        if not self.app.cfg:
+            return {}
+        current = self.app.cfg.data.get("mcp")
+        if not isinstance(current, dict):
+            return {}
+        servers = current.get("servers")
+        return servers if isinstance(servers, dict) else current
+
+    def _writable_servers(self) -> dict:
+        """Ensure and return the native V2 ``mcp.servers`` map."""
+        if not self.app.cfg:
+            return {}
+        data = self.app.cfg.data
+        current = data.get("mcp")
+        if not isinstance(current, dict):
+            current = data["mcp"] = {}
+        servers = current.get("servers")
+        if not isinstance(servers, dict):
+            # Migrate a V1 flat map on first write; V2 nests every server.
+            # Non-object entries are not servers, but are preserved verbatim so
+            # a save cannot silently drop data owned by another layer.
+            servers = {k: v for k, v in current.items()
+                       if isinstance(v, dict) and k != "servers"}
+            leftovers = {k: v for k, v in current.items()
+                         if not isinstance(v, dict) and k != "servers"}
+            current.clear()
+            current.update(leftovers)
+            current["servers"] = servers
+        return servers
+
     def _filter_servers(self, text: str):
         """Filter servers by search text"""
         if not text:
@@ -8648,7 +9586,7 @@ class McpTab(QWidget):
             return
 
         text = text.lower()
-        mcp = self.app.cfg.data.get("mcp", {}) if self.app.cfg else {}
+        mcp = self._servers() if self.app.cfg else {}
         filtered = {
             name: cfg for name, cfg in mcp.items()
             if text in name.lower() or _mcp_matches(cfg, text)
@@ -8659,7 +9597,7 @@ class McpTab(QWidget):
     def _update_table(self, servers: Optional[dict] = None):
         """Update table with servers"""
         if servers is None:
-            servers = self.app.cfg.data.get("mcp", {}) if self.app.cfg else {}
+            servers = self._servers() if self.app.cfg else {}
 
         self.table.setRowCount(len(servers))
         self.cbs = {}
@@ -8670,7 +9608,7 @@ class McpTab(QWidget):
 
             # Enabled checkbox
             enabled_check = QCheckBox()
-            enabled_check.setChecked(bool(cfg.get("enabled", True)))
+            enabled_check.setChecked(not bool(cfg.get("disabled", False)))
             enabled_check.stateChanged.connect(lambda _, n=name: self._toggle_enabled(n))
             self.table.setCellWidget(row, 0, enabled_check)
             self.cbs[name] = enabled_check
@@ -8723,7 +9661,7 @@ class McpTab(QWidget):
 
     def _visible_names(self) -> dict:
         """{name: cfg} for the rows currently shown in the table."""
-        mcp = (self.app.cfg.data.get("mcp", {}) if self.app.cfg else {})
+        mcp = (self._servers() if self.app.cfg else {})
         return {
             name: mcp[name] for name in
             (self.table.item(r, 1).text() for r in range(self.table.rowCount()))
@@ -8741,7 +9679,7 @@ class McpTab(QWidget):
             return
 
         name = name.strip()
-        mcp = self.app.cfg.data.setdefault("mcp", {})
+        mcp = self._writable_servers()
 
         if name in mcp:
             QMessageBox.warning(self, "Error", f"Server '{name}' already exists")
@@ -8750,7 +9688,6 @@ class McpTab(QWidget):
         mcp[name] = {
             "type": "remote",
             "url": "https://",
-            "enabled": True
         }
         self.app.mark_dirty()
         self.refresh()
@@ -8765,7 +9702,7 @@ class McpTab(QWidget):
                 return
             name = selected[0].text()
 
-        mcp = self.app.cfg.data.get("mcp", {})
+        mcp = self._servers()
         if name not in mcp:
             QMessageBox.warning(self, "Error", f"Server '{name}' not found")
             return
@@ -8801,7 +9738,7 @@ class McpTab(QWidget):
                 return
             name = selected[0].text()
 
-        mcp = self.app.cfg.data.get("mcp", {})
+        mcp = self._servers()
         cfg = mcp.get(name)
         if not isinstance(cfg, dict):
             QMessageBox.warning(self, "Error", f"Server '{name}' not found")
@@ -8842,14 +9779,14 @@ class McpTab(QWidget):
             if not _confirm(self, "Remove Servers", f"Remove {len(names)} selected servers?"):
                 return
 
-            mcp = self.app.cfg.data.get("mcp", {})
+            mcp = self._servers()
             for name in names:
                 mcp.pop(name, None)
         else:
             if not _confirm(self, "Remove Server", f"Remove server '{name}'?"):
                 return
 
-            self.app.cfg.data.get("mcp", {}).pop(name, None)
+            self._servers().pop(name, None)
 
         self.app.mark_dirty()
         self.refresh()
@@ -8873,7 +9810,7 @@ class McpTab(QWidget):
             QMessageBox.warning(self, "Import Error", str(e))
             return
 
-        mcp = self.app.cfg.data.setdefault("mcp", {})
+        mcp = self._writable_servers()
         added = 0
         updated = 0
 
@@ -8883,10 +9820,10 @@ class McpTab(QWidget):
                     self, "Server Exists",
                     f"Server '{name}' already exists. Overwrite?"
                 ):
-                    mcp[name] = cfg
+                    mcp[name] = _v2_server(cfg)
                     updated += 1
             else:
-                mcp[name] = cfg
+                mcp[name] = _v2_server(cfg)
                 added += 1
 
         self.app.mark_dirty()
@@ -8905,7 +9842,7 @@ class McpTab(QWidget):
         if not path:
             return
 
-        mcp = self.app.cfg.data.get("mcp", {})
+        mcp = self._servers()
         if not mcp:
             QMessageBox.information(self, "Export", "No MCP servers to export")
             return
@@ -8920,11 +9857,12 @@ class McpTab(QWidget):
     def _set_all_enabled(self, enabled: bool):
         """Enable/disable every dict entry (non-dict entries are left alone)"""
         self.app.snapshot_state()
-        mcp = self.app.cfg.data.get("mcp", {})
+        mcp = self._writable_servers()
         changed = False
         for name in mcp:
             if isinstance(mcp[name], dict):
-                mcp[name]["enabled"] = enabled
+                mcp[name]["disabled"] = not enabled
+                mcp[name].pop("enabled", None)
                 changed = True
         if changed:
             self.app.mark_dirty()
@@ -8932,11 +9870,12 @@ class McpTab(QWidget):
 
     def _toggle_enabled(self, name: str):
         """Toggle enabled state for server"""
-        mcp = self.app.cfg.data.get("mcp", {})
+        mcp = self._writable_servers()
         cfg = mcp.get(name)
         if isinstance(cfg, dict) and name in self.cbs:
             self.app.snapshot_state()
-            cfg["enabled"] = self.cbs[name].isChecked()
+            cfg["disabled"] = not self.cbs[name].isChecked()
+            cfg.pop("enabled", None)
             self.app.mark_dirty()
 
 
@@ -8948,12 +9887,12 @@ class McpTab(QWidget):
             cfg = dlg.result_server_config
             if not key or not cfg:
                 return
-            mcp = self.app.cfg.data.setdefault("mcp", {})
+            mcp = self._writable_servers()
             if key in mcp:
                 if not _confirm(self, "Overwrite Server", f"Server '{key}' already exists. Overwrite?"):
                     return
             self.app.snapshot_state()
-            mcp[key] = cfg
+            mcp[key] = _v2_server(cfg)
             self.app.mark_dirty()
             self.refresh()
             QMessageBox.information(self, "Installed", f"MCP server '{key}' installed successfully.")
@@ -8965,7 +9904,7 @@ class McpTab(QWidget):
         an edit. Remote entries take the cell text as their url; local entries
         are re-split with shlex so what was displayed round-trips.
         """
-        mcp = self.app.cfg.data.get("mcp", {})
+        mcp = self._servers()
         changed = False
         for r in range(self.table.rowCount()):
             name_item = self.table.item(r, 1)
@@ -8991,16 +9930,20 @@ class McpTab(QWidget):
 
 # Plugins tab
 def _name_of_plugin(entry) -> str:
-    """Extract plugin name/specifier from string or [name, options] tuple."""
+    """Extract a plugin name from a V2 directive or a V1 tuple entry."""
     if isinstance(entry, str):
-        return entry.strip()
+        return entry.strip().lstrip("-")
+    if isinstance(entry, dict) and isinstance(entry.get("package"), str):
+        return entry["package"].strip()
     if isinstance(entry, (list, tuple)) and entry and isinstance(entry[0], str):
-        return entry[0].strip()
+        return entry[0].strip().lstrip("-")
     return ""
 
 
 def _opts_of_plugin(entry) -> Optional[dict]:
-    """Extract options dict from [name, options] tuple, if any."""
+    """Extract options from a V2 object or a V1 tuple entry, if any."""
+    if isinstance(entry, dict) and isinstance(entry.get("options"), dict):
+        return entry["options"]
     if isinstance(entry, (list, tuple)) and len(entry) >= 2 and isinstance(entry[1], dict):
         return entry[1]
     return None
@@ -9081,9 +10024,15 @@ class PluginsTab(QWidget):
         layout.addWidget(self.status_label)
 
     def _get_raw_plugins(self) -> list:
-        """Get plugin list from config data."""
-        plugins = self.app.cfg.data.get("plugin", []) if self.app.cfg else []
-        return plugins if isinstance(plugins, list) else []
+        """Get the V2 `plugins` array (V1 `plugin` is read-only)."""
+        if not self.app.cfg:
+            return []
+        data = self.app.cfg.data
+        current = data.get("plugins")
+        if isinstance(current, list):
+            return current
+        legacy = data.get("plugin")
+        return legacy if isinstance(legacy, list) else []
 
     def _display_entries(self) -> List[Any]:
         """Combine active plugins from config and remembered-disabled ones."""
@@ -9110,7 +10059,8 @@ class PluginsTab(QWidget):
 
     def _active_names(self) -> set:
         """Names currently present in the config's plugin[] list."""
-        return {_name_of_plugin(e) for e in self._get_raw_plugins()} - {""}
+        return {_name_of_plugin(e) for e in self._get_raw_plugins()
+                if not (isinstance(e, str) and e.strip().startswith("-"))} - {""}
 
     def _disabled_names(self) -> set:
         """Remembered-disabled names that are not enabled in the config.
@@ -9119,6 +10069,10 @@ class PluginsTab(QWidget):
         from a stale legacy file), so migrating old state can never silently
         re-disable a plugin the user has since re-enabled."""
         disabled = self.state_store.get_disabled(self.app.cfg.path) if self.app.cfg else set()
+        # V2 expresses disablement as "-name" directives in the plugins array.
+        for entry in self._get_raw_plugins():
+            if isinstance(entry, str) and entry.startswith("-"):
+                disabled.add(entry[1:])
         return set(disabled) - self._active_names() - self._removed
 
     def _filter_plugins(self, text: str):
@@ -9205,7 +10159,7 @@ class PluginsTab(QWidget):
         total = self.table.rowCount()
         en = sum(1 for cb in self._visible_cbs.values() if cb.isChecked())
         self.status_label.setText(
-            f"{total} plugins ({en} enabled). Disabled plugins are remembered in cache with options intact."
+            f"{total} plugins ({en} enabled). V2 disables plugins with '-name' directives."
         )
 
     def refresh(self):
@@ -9434,241 +10388,270 @@ class PluginsTab(QWidget):
         the visible `cbs`.
         """
         disabled_names = self._disabled_names()
-        active = []
-        disabled_dict = {}
+        directives = []
 
         for name, entry in self._entries.items():
             if name in self._removed:
                 continue
             if self._checked.get(name, True) and name not in disabled_names:
-                active.append(entry)
+                opts = _opts_of_plugin(entry)
+                directives.append({"package": name, "options": opts} if opts else name)
             else:
-                disabled_dict[name] = entry
+                directives.append("-" + name)
 
-        data["plugin"] = active
-        if self.app.cfg:
-            self.state_store.set_disabled(self.app.cfg.path, disabled_dict)
+        data["plugins"] = directives
+        data.pop("plugin", None)
         self._removed.clear()
 
 
-# Permissions tab
+# Permissions & policies tabs (OpenCode V2).
+#
+# V2 uses an ordered `permissions` array of {action, resource, effect} rules;
+# the V1 `permission` object is displayed read-only as a migration hint.
 class PermissionTab(QWidget):
-    """Enhanced permission tab with search"""
+    """V2 permission-rule editor with search."""
 
-    # Categories the schema restricts to a bare action string
-    # (PermissionActionConfig) — a path/level map is invalid for these.
-    ACTION_ONLY = ("todowrite", "question", "webfetch", "websearch", "doom_loop")
+    V1_ACTIONS = {
+        "bash": "shell", "task": "subagent", "write": "edit", "patch": "edit",
+    }
 
     def __init__(self, app):
         super().__init__()
         self.app = app
 
         layout = QVBoxLayout(self)
-
-        # Search
         self.search_edit = QLineEdit()
         self.search_edit.setPlaceholderText("Search permissions...")
         self.search_edit.textChanged.connect(self._filter_permissions)
         layout.addWidget(self.search_edit)
 
-        # Tree
         self.tree = QTreeWidget()
-        self.tree.setHeaderLabels(["Category", "Path", "Level"])
+        self.tree.setHeaderLabels(["Action", "Resource", "Effect"])
         self.tree.setColumnCount(3)
         self.tree.setSelectionMode(QTreeWidget.ExtendedSelection)
         layout.addWidget(self.tree)
 
-        # Buttons
-        button_layout = QHBoxLayout()
+        self.hint = QLabel("")
+        self.hint.setWordWrap(True)
+        self.hint.setStyleSheet("color: gray;")
+        layout.addWidget(self.hint)
+
+        buttons = QHBoxLayout()
         add_btn = QPushButton("+ Add Rule")
         add_btn.clicked.connect(self._add_rule)
         remove_btn = QPushButton("Remove Selected")
         remove_btn.clicked.connect(self._remove_selected)
-        button_layout.addWidget(add_btn)
-        button_layout.addWidget(remove_btn)
-        layout.addLayout(button_layout)
+        buttons.addWidget(add_btn)
+        buttons.addWidget(remove_btn)
+        layout.addLayout(buttons)
+        self.refresh()
 
-    def _perm(self):
-        """Raw `permission` value, or {} when there is no config."""
-        return self.app.cfg.data.get("permission") if self.app.cfg else None
+    @property
+    def _cfg(self):
+        return self.app.cfg if self.app.cfg else None
 
-    def _rules(self, perm):
-        """`permission` as a dict of categories; {} for the string form.
+    def _rules(self):
+        cfg = self._cfg
+        value = cfg.data.get("permissions") if cfg else None
+        return value if isinstance(value, list) else []
 
-        The schema allows a bare action string ("allow"/"ask"/"deny") as the
-        whole permission block, which has no .items().
-        """
-        return perm if isinstance(perm, dict) else {}
+    def _legacy(self):
+        cfg = self._cfg
+        return (cfg.data.get("permission") if cfg else None)
 
-    def _filter_permissions(self, text: str):
-        """Filter permissions by search text"""
-        if not text:
-            self.refresh()
-            return
-
+    def _filter_permissions(self, text):
         text = text.lower()
-        raw = self._perm()
-        if isinstance(raw, str):
-            # whole-block action string: a single implicit row
-            self._update_tree({"": raw} if text in raw.lower() else {})
-            return
+        self._update_tree([r for r in self._rules()
+                           if any(text in str(r.get(k, "")).lower()
+                                  for k in ("action", "resource", "effect"))])
 
-        perm = self._rules(raw)
-        filtered = {}
-
-        for category, rules in perm.items():
-            if not isinstance(rules, dict):
-                # action-only category, e.g. {"edit": "ask"}
-                if text in category.lower() or text in str(rules).lower():
-                    filtered[category] = rules
-                continue
-
-            matching_rules = {
-                path: level for path, level in rules.items()
-                if text in category.lower() or text in path.lower() or text in str(level).lower()
-            }
-
-            if matching_rules:
-                filtered[category] = matching_rules
-
-        self._update_tree(filtered)
-
-    def _update_tree(self, permissions: Optional[dict] = None):
-        """Update tree with permissions"""
-        if permissions is None:
-            raw = self._perm()
-            # the whole block may be a single action string
-            permissions = {"": raw} if isinstance(raw, str) else self._rules(raw)
-
+    def _update_tree(self, rules=None):
         self.tree.clear()
-
-        for category, rules in permissions.items():
-            if category == "" and isinstance(rules, str):
-                # the whole block is a single action string
-                root = QTreeWidgetItem(self.tree)
-                root.setText(0, "permission")
-                root.setText(2, rules)
-                root.setData(0, Qt.UserRole, "block")
+        if rules is None:
+            rules = self._rules()
+        for rule in rules:
+            if not isinstance(rule, dict):
                 continue
+            item = QTreeWidgetItem(self.tree)
+            item.setText(0, str(rule.get("action", "")))
+            item.setText(1, str(rule.get("resource", "")))
+            item.setText(2, str(rule.get("effect", "")))
+            item.setData(0, Qt.UserRole, dict(rule))
 
-            category_item = QTreeWidgetItem(self.tree)
-            category_item.setText(0, category)
-            category_item.setData(0, Qt.UserRole, "cat")
-
-            if not isinstance(rules, dict):
-                # action-only category: no path level
-                category_item.setText(2, str(rules))
-                continue
-
-            for path, level in rules.items():
-                rule_item = QTreeWidgetItem(category_item)
-                rule_item.setText(1, path)
-                rule_item.setText(2, str(level))
-                rule_item.setData(0, Qt.UserRole, "rule")
-
-        self.tree.expandAll()
+        legacy = self._legacy()
+        if legacy is not None:
+            self.hint.setText(
+                "V1 'permission' block is read-only. Use Tools → Universal Config "
+                "Converter (OpenCode V1 → V2) to migrate it to this ordered list.")
+            if not rules and isinstance(legacy, dict):
+                for action, value in legacy.items():
+                    if isinstance(value, dict):
+                        for path, effect in value.items():
+                            item = QTreeWidgetItem(self.tree)
+                            item.setText(0, self.V1_ACTIONS.get(action, action))
+                            item.setText(1, str(path))
+                            item.setText(2, str(effect))
+                    else:
+                        item = QTreeWidgetItem(self.tree)
+                        item.setText(0, self.V1_ACTIONS.get(action, action))
+                        item.setText(1, "*")
+                        item.setText(2, str(value))
+        else:
+            self.hint.setText("Rules are evaluated in order; later rules can override earlier ones.")
+        self.tree.resizeColumnToContents(0)
 
     def refresh(self):
-        """Refresh tree with current data"""
         self._update_tree()
 
     def _add_rule(self):
-        """Add new permission rule"""
-        raw = self._perm()
-        if raw is not None and not isinstance(raw, dict):
-            QMessageBox.information(
-                self, "Add Permission Rule",
-                'This config sets "permission" to a single action string.\n'
-                "Turn it into an object in the Raw JSON tab before adding rules.",
-            )
+        cfg = self._cfg
+        if cfg is None:
             return
-        self.app.snapshot_state()
-        category, ok = QInputDialog.getText(
-            self, "Add Permission Rule", "Category:",
-            QLineEdit.Normal, "read"
-        )
-        if not ok or not category.strip():
+        action, ok = QInputDialog.getText(
+            self, "Add Permission Rule", "Action:", QLineEdit.Normal, "shell")
+        if not ok or not action.strip():
             return
-        category = category.strip()
-
-        action_only = category in self.ACTION_ONLY
-        path = ""
-        if not action_only:
-            path, ok = QInputDialog.getText(
-                self, "Add Permission Rule", "Path:",
-                QLineEdit.Normal, "*"
-            )
-            if not ok or not path.strip():
-                return
-            path = path.strip()
-
-        level, ok = QInputDialog.getItem(
-            self, "Add Permission Rule", "Level:",
-            ["ask", "allow", "deny"], 0, False
-        )
+        resource, ok = QInputDialog.getText(
+            self, "Add Permission Rule", "Resource:", QLineEdit.Normal, "*")
+        if not ok or not resource.strip():
+            return
+        effect, ok = QInputDialog.getItem(
+            self, "Add Permission Rule", "Effect:", ["ask", "allow", "deny"], 0, False)
         if not ok:
             return
-
-        perm = self.app.cfg.data.setdefault("permission", {})
-        if not isinstance(perm, dict):
-            return
-        if action_only:
-            perm[category] = level
-        else:
-            # A category may already hold a bare action string ({"bash":"ask"});
-            # keep it as the catch-all "*" rule instead of discarding it.
-            old = perm.get(category)
-            if isinstance(old, str):
-                perm[category] = {"*": old}
-            elif isinstance(old, dict):
-                perm[category] = old
-            else:
-                perm[category] = {}
-            perm[category][path] = level
-        self.app.mark_dirty()
+        self.app.snapshot_state("opencode")
+        rules = cfg.data.setdefault("permissions", [])
+        if not isinstance(rules, list):
+            rules = cfg.data["permissions"] = []
+        rules.append({
+            "action": self.V1_ACTIONS.get(action.strip(), action.strip()),
+            "resource": resource.strip(), "effect": effect,
+        })
+        cfg.data.pop("permission", None)
+        self.app.mark_dirty("opencode")
         self.refresh()
 
     def _remove_selected(self):
-        """Remove selected permission rules"""
-        raw = self._perm()
-        if isinstance(raw, str):
-            QMessageBox.information(
-                self, "Remove", "Nothing to remove: permission is a single action string.")
+        cfg = self._cfg
+        if cfg is None:
             return
-        perm = self._rules(raw)
-        self.app.snapshot_state()
-        selected = self.tree.selectedItems()
-        if not selected:
-            QMessageBox.information(self, "Remove", "Please select rules to remove")
+        rows = sorted({item.treeWidget().indexOfTopLevelItem(item)
+                       for item in self.tree.selectedItems() if item.parent() is None},
+                      reverse=True)
+        if not rows:
+            QMessageBox.information(self, "Remove", "Select permission rules to remove")
             return
-
-        removed = 0
-
-        for item in selected:
-            if item.parent() is None:
-                # Category
-                category = item.text(0)
-                if category in perm:
-                    removed += max(1, len(perm[category]) if isinstance(perm[category], dict) else 1)
-                    perm.pop(category)
-            else:
-                # Rule
-                category = item.parent().text(0)
-                path = item.text(1)
-                if isinstance(perm.get(category), dict) and path in perm[category]:
-                    removed += 1
-                    perm[category].pop(path)
-                    if not perm[category]:
-                        perm.pop(category)
-
-        self.app.mark_dirty()
+        self.app.snapshot_state("opencode")
+        rules = self._rules()
+        for row in rows:
+            if 0 <= row < len(rules):
+                rules.pop(row)
+        if not rules:
+            cfg.data.pop("permissions", None)
+        self.app.mark_dirty("opencode")
         self.refresh()
-        QMessageBox.information(self, "Remove", f"Removed {removed} permission rules")
 
     def collect(self, data: dict):
-        """Collect data from UI"""
-        # Permissions are edited directly in the config
-        pass
+        """Rules are written directly to cfg.data by the add/remove actions."""
+        return
+
+
+class PoliciesTab(QWidget):
+    """Editor for the ordered V2 `policies` array."""
+
+    def __init__(self, app):
+        super().__init__()
+        self.app = app
+        lay = QVBoxLayout(self)
+        self.search_edit = QLineEdit()
+        self.search_edit.setPlaceholderText("Search policies...")
+        self.search_edit.textChanged.connect(
+            lambda text: self._update_tree([p for p in self._policies()
+                                            if text.lower() in str(p).lower()]))
+        lay.addWidget(self.search_edit)
+        self.tree = QTreeWidget()
+        self.tree.setHeaderLabels(["Action", "Resource", "Effect"])
+        self.tree.setSelectionMode(QTreeWidget.ExtendedSelection)
+        lay.addWidget(self.tree)
+        lay.addWidget(QLabel(
+            "Policies enforce provider/tool/MCP restrictions. Ordered statements "
+            "from broader config can be overridden by narrower config."))
+        buttons = QHBoxLayout()
+        add = QPushButton("+ Add Policy")
+        add.clicked.connect(self._add)
+        remove = QPushButton("Remove Selected")
+        remove.clicked.connect(self._remove)
+        buttons.addWidget(add)
+        buttons.addWidget(remove)
+        lay.addLayout(buttons)
+        self.refresh()
+
+    def _policies(self):
+        cfg = self.app.cfg
+        value = cfg.data.get("policies") if cfg else None
+        return value if isinstance(value, list) else []
+
+    def _update_tree(self, policies=None):
+        self.tree.clear()
+        for policy in self._policies() if policies is None else policies:
+            if not isinstance(policy, dict):
+                continue
+            item = QTreeWidgetItem(self.tree)
+            item.setText(0, str(policy.get("action", "")))
+            item.setText(1, str(policy.get("resource", "")))
+            item.setText(2, str(policy.get("effect", "")))
+            item.setData(0, Qt.UserRole, dict(policy))
+        self.tree.resizeColumnToContents(0)
+
+    def refresh(self):
+        self._update_tree()
+
+    def _add(self):
+        cfg = self.app.cfg
+        if cfg is None:
+            return
+        action, ok = QInputDialog.getText(self, "Add Policy", "Action:",
+                                          QLineEdit.Normal, "provider.use")
+        if not ok or not action.strip():
+            return
+        resource, ok = QInputDialog.getText(self, "Add Policy", "Resource:",
+                                            QLineEdit.Normal, "*")
+        if not ok or not resource.strip():
+            return
+        effect, ok = QInputDialog.getItem(self, "Add Policy", "Effect:",
+                                          ["allow", "deny"], 0, False)
+        if not ok:
+            return
+        self.app.snapshot_state("opencode")
+        rules = cfg.data.setdefault("policies", [])
+        if not isinstance(rules, list):
+            rules = cfg.data["policies"] = []
+        rules.append({"action": action.strip(), "resource": resource.strip(),
+                      "effect": effect})
+        self.app.mark_dirty("opencode")
+        self.refresh()
+
+    def _remove(self):
+        cfg = self.app.cfg
+        if cfg is None:
+            return
+        rows = sorted({item.treeWidget().indexOfTopLevelItem(item)
+                       for item in self.tree.selectedItems() if item.parent() is None},
+                      reverse=True)
+        if not rows:
+            return
+        self.app.snapshot_state("opencode")
+        rules = self._policies()
+        for row in rows:
+            if 0 <= row < len(rules):
+                rules.pop(row)
+        if not rules:
+            cfg.data.pop("policies", None)
+        self.app.mark_dirty("opencode")
+        self.refresh()
+
+    def collect(self, data: dict):
+        return
 # Runtime tab and its small editor widgets
 class StringListEdit(QWidget):
     """Editable list of strings backed by a nested key path in the config."""
@@ -9967,12 +10950,14 @@ class RuntimeTab(BaseTab):
         aform.addRow("Watcher ignore", self.watcher_ignore)
         self.instructions = self._list(["instructions"], "path/glob", "instructions")
         aform.addRow("Instructions", self.instructions)
-        self.skills_paths = self._list(["skills", "paths"], "path", "skills")
-        aform.addRow("Skill paths", self.skills_paths)
-        self.skills_urls = self._list(["skills", "urls"], "url", "skills")
-        aform.addRow("Skill URLs", self.skills_urls)
+        # V2 combines paths and URLs into one ordered array (V1 map is read-only).
+        self.skills_paths = self._list(["skills"], "path or URL", "skills")
+        aform.addRow("Skills (paths + URLs)", self.skills_paths)
+        self.skills_urls = None
         self.tools = BoolMapEditor(self.app, ["tools"], on_change=self._t("tools"))
-        aform.addRow("Tools", self.tools)
+        aform.addRow("Tools (V1)", self.tools)
+        aform.addRow(QLabel("V2 expresses tool access as ordered 'permissions' rules "
+                            "(Permissions tab); V1 'tools' is read-only."))
         lay.addWidget(adv_box)
 
         # ---- Experimental ----
@@ -10075,15 +11060,17 @@ class RuntimeTab(BaseTab):
         comp = data.get("compaction") if isinstance(data.get("compaction"), dict) else {}
         self._set_checked(self.comp_auto, comp.get("auto", True))
         self._set_checked(self.comp_prune, comp.get("prune", False))
-        self._set_opt_spin(self.comp_reserved, comp.get("reserved"))
+        keep = comp.get("keep") if isinstance(comp.get("keep"), dict) else {}
+        self._set_opt_spin(self.comp_preserve, keep.get("tokens", comp.get("preserve_recent_tokens")))
+        self._set_opt_spin(self.comp_reserved, comp.get("buffer", comp.get("reserved")))
         self._set_opt_spin(self.comp_tail, comp.get("tail_turns"))
-        self._set_opt_spin(self.comp_preserve, comp.get("preserve_recent_tokens"))
 
         toolo = data.get("tool_output") if isinstance(data.get("tool_output"), dict) else {}
         self._set_spin(self.tool_lines, toolo.get("max_lines"))
         self._set_spin(self.tool_bytes, toolo.get("max_bytes"))
 
-        att = data.get("attachment", {}).get("image") if isinstance(data.get("attachment"), dict) else None
+        root = data.get("media") if isinstance(data.get("media"), dict) else data.get("attachment")
+        att = root.get("image") if isinstance(root, dict) else None
         att = att if isinstance(att, dict) else {}
         self._set_checked(self.att_resize, att.get("auto_resize", True))
         self._set_spin(self.att_w, att.get("max_width"))
@@ -10095,7 +11082,6 @@ class RuntimeTab(BaseTab):
         self.watcher_ignore.refresh()
         self.instructions.refresh()
         self.skills_paths.refresh()
-        self.skills_urls.refresh()
         self.tools.refresh()
 
         exp = data.get("experimental") if isinstance(data.get("experimental"), dict) else {}
@@ -10103,11 +11089,13 @@ class RuntimeTab(BaseTab):
         self._set_checked(self.exp_batch, exp.get("batch_tool", False))
         self._set_checked(self.exp_otel, exp.get("openTelemetry", False))
         self._set_checked(self.exp_loop, exp.get("continue_loop_on_deny", False))
-        self._set_spin(self.exp_mcp_timeout, exp.get("mcp_timeout"))
+        mcp = data.get("mcp") if isinstance(data.get("mcp"), dict) else {}
+        timeout = mcp.get("timeout") if isinstance(mcp.get("timeout"), dict) else {}
+        self._set_spin(self.exp_mcp_timeout, timeout.get("catalog", exp.get("mcp_timeout")))
         self.exp_primary_tools.refresh()
         self.policies.blockSignals(True)
         self.policies.setRowCount(0)
-        for pol in exp.get("policies", []) if isinstance(exp.get("policies"), list) else []:
+        for pol in data.get("policies", []) if isinstance(data.get("policies"), list) else []:
             if not isinstance(pol, dict):
                 continue
             r = self.policies.rowCount()
@@ -10120,25 +11108,23 @@ class RuntimeTab(BaseTab):
     # --- collect ---
     def collect(self, data):
         if "server" in self._touched:
-            srv = data.setdefault("server", {})
-            if not isinstance(srv, dict):
-                data["server"] = srv = {}
-            self._put(srv, "port", self.server_port.value() or None, None)
-            self._put(srv, "hostname", self.server_host.value(), "")
-            self._put(srv, "mdns", self.server_mdns.isChecked(), None)
-            self._put(srv, "mdnsDomain", self.server_mdns_domain.value(), "")
-            # collect from the root: data_path is absolute (["server","cors"])
-            self.server_cors.collect(data)
-            if not srv:
-                data.pop("server", None)
+            # V2 has no `server` config field (service options are CLI/env
+            # based); V1 values are shown read-only from refresh().
+            data.pop("server", None)
 
         if "compaction" in self._touched:
             comp = data.setdefault("compaction", {})
             self._put(comp, "auto", self.comp_auto.isChecked(), True)
-            self._put(comp, "prune", self.comp_prune.isChecked(), False)
-            self._put(comp, "reserved", self._opt_int(self.comp_reserved), None)
-            self._put(comp, "tail_turns", self._opt_int(self.comp_tail), None)
-            self._put(comp, "preserve_recent_tokens", self._opt_int(self.comp_preserve), None)
+            comp.pop("prune", None)
+            comp.pop("tail_turns", None)
+            tokens = self._opt_int(self.comp_preserve)
+            if tokens is not None:
+                comp["keep"] = {"tokens": tokens}
+            else:
+                comp.pop("keep", None)
+            self._put(comp, "buffer", self._opt_int(self.comp_reserved), None)
+            comp.pop("reserved", None)
+            comp.pop("preserve_recent_tokens", None)
             if not comp:
                 data.pop("compaction", None)
 
@@ -10150,15 +11136,21 @@ class RuntimeTab(BaseTab):
                 data.pop("tool_output", None)
 
         if "attachment" in self._touched:
-            att = data.setdefault("attachment", {}).setdefault("image", {})
+            media = data.get("media")
+            if not isinstance(media, dict):
+                media = data["media"] = {}
+            att = media.setdefault("image", {})
+            if not isinstance(att, dict):
+                att = media["image"] = {}
             self._put(att, "auto_resize", self.att_resize.isChecked(), True)
             self._put(att, "max_width", self.att_w.value() or None, None)
             self._put(att, "max_height", self.att_h.value() or None, None)
             self._put(att, "max_base64_bytes", self.att_bytes.value() or None, None)
             if not att:
-                data.get("attachment", {}).pop("image", None)
-            if not data.get("attachment", {}):
-                data.pop("attachment", None)
+                media.pop("image", None)
+            if not media:
+                data.pop("media", None)
+            data.pop("attachment", None)
 
         if "formatter" in self._touched:
             self.formatter.collect(data)
@@ -10175,20 +11167,34 @@ class RuntimeTab(BaseTab):
             self.instructions.collect(data)
         if "skills" in self._touched:
             self.skills_paths.collect(data)
-            self.skills_urls.collect(data)
-            if isinstance(data.get("skills"), dict) and not data["skills"]:
-                data.pop("skills")
         if "tools" in self._touched:
-            self.tools.collect(data)
+            temp = {}
+            self.tools.collect(temp)
+            tools = temp.get("tools")
+            if isinstance(tools, dict):
+                rules = data.get("permissions")
+                rules = list(rules) if isinstance(rules, list) else []
+                for action, enabled in tools.items():
+                    rules = [r for r in rules if not (
+                        isinstance(r, dict) and r.get("action") == action
+                        and r.get("resource") == "*")]
+                    rules.append({"action": action, "resource": "*",
+                                  "effect": "allow" if enabled else "deny"})
+                data["permissions"] = rules
 
         if "experimental" in self._touched:
-            exp = data.setdefault("experimental", {})
-            self._put(exp, "disable_paste_summary", self.exp_disable_paste.isChecked(), False)
-            self._put(exp, "batch_tool", self.exp_batch.isChecked(), False)
-            self._put(exp, "openTelemetry", self.exp_otel.isChecked(), False)
-            self._put(exp, "continue_loop_on_deny", self.exp_loop.isChecked(), False)
-            self._put(exp, "mcp_timeout", self.exp_mcp_timeout.value() or None, None)
-            self.exp_primary_tools.collect(data)
+            exp = data.get("experimental")
+            if not isinstance(exp, dict):
+                exp = data["experimental"] = {}
+            # V1-only experimental switches (batch_tool, openTelemetry,
+            # primary_tools, continue_loop_on_deny, disable_paste_summary) are
+            # not written: V2 ignores them. Use the converter to drop them.
+            timeout = self._opt_int(self.exp_mcp_timeout)
+            if timeout is not None:
+                mcp = data.get("mcp")
+                if not isinstance(mcp, dict):
+                    mcp = data["mcp"] = {}
+                mcp["timeout"] = {"catalog": timeout, "execution": timeout}
             pols = []
             for r in range(self.policies.rowCount()):
                 eff = self.policies.item(r, 0).text() if self.policies.item(r, 0) else ""
@@ -10206,7 +11212,10 @@ class RuntimeTab(BaseTab):
                     )
                     continue
                 pols.append({"effect": eff, "action": act, "resource": res})
-            self._put(exp, "policies", pols, [])
+            if pols:
+                existing = data.get("policies")
+                data["policies"] = (existing + pols) if isinstance(existing, list) else pols
+            exp.pop("policies", None)
             if not exp:
                 data.pop("experimental", None)
 
@@ -10236,17 +11245,11 @@ class AgentEditDialog(QDialog):
         idx = self.mode_combo.findData(cfg.get("mode", ""))
         self.mode_combo.setCurrentIndex(max(0, idx))
         form.addRow("Mode", self.mode_combo)
-        self.prompt_edit = QPlainTextEdit(cfg.get("prompt", "") or "")
+        self.prompt_edit = QPlainTextEdit(cfg.get("system", cfg.get("prompt", "")) or "")
         self.prompt_edit.setMaximumHeight(120)
-        form.addRow("Prompt", self.prompt_edit)
-        self.temp = self._double(-1000)
-        if isinstance(cfg.get("temperature"), (int, float)):
-            self.temp.setValue(cfg["temperature"])
-        form.addRow("Temperature", self.temp)
-        self.top_p = self._double(-1000)
-        if isinstance(cfg.get("top_p"), (int, float)):
-            self.top_p.setValue(cfg["top_p"])
-        form.addRow("Top P", self.top_p)
+        form.addRow("System prompt", self.prompt_edit)
+        self.variant_edit = QLineEdit(cfg.get("variant", "") or "")
+        form.addRow("Model variant (#)", self.variant_edit)
         self.steps = QSpinBox()
         # -1 == '(inherit)': the schema requires steps > 0, so a dialog that
         # was never touched must omit the key rather than write steps: 0.
@@ -10262,8 +11265,8 @@ class AgentEditDialog(QDialog):
         self.hidden.setChecked(bool(cfg.get("hidden", False)))
         form.addRow("Hidden", self.hidden)
         self.disable = QCheckBox("Disabled")
-        self.disable.setChecked(bool(cfg.get("disable", False)))
-        form.addRow("Disable", self.disable)
+        self.disable.setChecked(bool(cfg.get("disabled", cfg.get("disable", False))))
+        form.addRow("Disabled", self.disable)
         self.color_edit = QLineEdit(cfg.get("color", "") or "")
         self.color_edit.setPlaceholderText("#FF5733 or primary")
         form.addRow("Color", self.color_edit)
@@ -10290,22 +11293,21 @@ class AgentEditDialog(QDialog):
         return d
 
     def values(self) -> dict:
+        model = self.model_edit.text().strip()
+        variant = self.variant_edit.text().strip().lstrip("#")
+        if model and variant and "#" not in model:
+            model = f"{model}#{variant}"
         out = {
             "name": self.name_edit.text().strip(),
             "description": self.desc_edit.text(),
-            "model": self.model_edit.text().strip(),
+            "model": model,
             "mode": self.mode_combo.currentData() or "",
-            "prompt": self.prompt_edit.toPlainText(),
+            "system": self.prompt_edit.toPlainText(),
             "hidden": self.hidden.isChecked(),
-            "disable": self.disable.isChecked(),
+            "disabled": self.disable.isChecked(),
             "color": self.color_edit.text().strip(),
         }
-        if self.temp.value() != -1000:
-            out["temperature"] = self.temp.value()
-        if self.top_p.value() != -1000:
-            out["top_p"] = self.top_p.value()
         # 0 means "inherit": emit None so an existing steps value is removed.
-        # The schema (exclusiveMinimum: 0) rejects steps: 0.
         out["steps"] = self.steps.value() or None
         return out
 
@@ -10349,7 +11351,13 @@ class AgentsTab(QWidget):
         lay.addWidget(self.status)
 
     def _agents(self):
-        return self.app.cfg.data.get("agent", {}) if self.app.cfg else {}
+        if not self.app.cfg:
+            return {}
+        data = self.app.cfg.data
+        # V1 `agent` is read-only: edits always go to the V2 `agents` map.
+        current = data.get("agents")
+        return current if isinstance(current, dict) else (
+            data.get("agent", {}) if isinstance(data.get("agent"), dict) else {})
 
     def refresh(self):
         self._update_table(self._agents())
@@ -10367,7 +11375,8 @@ class AgentsTab(QWidget):
             if not isinstance(cfg, dict):
                 cfg = {}
             self.table.setItem(row, 0, QTableWidgetItem(name))
-            self.table.setItem(row, 1, QTableWidgetItem(cfg.get("description", "")))
+            self.table.setItem(row, 1, QTableWidgetItem(
+                cfg.get("description", "") or cfg.get("system", cfg.get("prompt", ""))[:60]))
             self.table.setItem(row, 2, QTableWidgetItem(cfg.get("mode", "")))
             self.table.setItem(row, 3, QTableWidgetItem(cfg.get("model", "") or ""))
             w = QWidget()
@@ -10409,7 +11418,7 @@ class AgentsTab(QWidget):
                 "Use Edit to change it.")
             return
         self.app.snapshot_state()
-        agents = self.app.cfg.data.setdefault("agent", {})
+        agents = self.app.cfg.data.setdefault("agents", {})
         agents[name] = {k: val for k, val in v.items() if val not in (None, "")}
         self.app.mark_dirty()
         self.refresh()
@@ -10434,7 +11443,7 @@ class AgentsTab(QWidget):
                 self, "Agent", f"An agent named '{newname}' already exists.")
             return
         self.app.snapshot_state()
-        agents = self.app.cfg.data.setdefault("agent", {})
+        agents = self.app.cfg.data.setdefault("agents", {})
         merged = dict(cfg)  # preserve unknown keys (permission, options, tools, ...)
         for k, val in v.items():
             if val in (None, ""):
@@ -10453,10 +11462,10 @@ class AgentsTab(QWidget):
             if not name:
                 return
         self.app.snapshot_state()
-        agents = self.app.cfg.data.setdefault("agent", {})
+        agents = self.app.cfg.data.setdefault("agents", {})
         agents.pop(name, None)
         if not agents:
-            self.app.cfg.data.pop("agent", None)
+            self.app.cfg.data.pop("agents", None)
         self.app.mark_dirty()
         self.refresh()
 
@@ -10484,9 +11493,9 @@ class CommandEditDialog(QDialog):
         form.addRow("Model", self.model_edit)
         self.variant_edit = QLineEdit(cfg.get("variant", ""))
         form.addRow("Variant", self.variant_edit)
-        self.subtask = QCheckBox("Run as subtask")
-        self.subtask.setChecked(bool(cfg.get("subtask", False)))
-        form.addRow("Subtask", self.subtask)
+        self.subtask = QCheckBox("Run as subagent (background)")
+        self.subtask.setChecked(bool(cfg.get("subagent", cfg.get("subtask", False))))
+        form.addRow("Subagent", self.subtask)
         self.template_edit = QPlainTextEdit(cfg.get("template", "") or "")
         self.template_edit.setMaximumHeight(150)
         form.addRow("Template", self.template_edit)
@@ -10496,13 +11505,16 @@ class CommandEditDialog(QDialog):
         form.addRow(bb)
 
     def values(self) -> dict:
+        model = self.model_edit.text().strip()
+        variant = self.variant_edit.text().strip().lstrip("#")
+        if model and variant and "#" not in model:
+            model = f"{model}#{variant}"
         return {
             "name": self.name_edit.text().strip(),
             "description": self.desc_edit.text(),
             "agent": self.agent_edit.text().strip(),
-            "model": self.model_edit.text().strip(),
-            "variant": self.variant_edit.text().strip(),
-            "subtask": self.subtask.isChecked(),
+            "model": model,
+            "subagent": self.subtask.isChecked(),
             "template": self.template_edit.toPlainText(),
         }
 
@@ -10534,7 +11546,12 @@ class CommandsTab(QWidget):
         lay.addWidget(self.status)
 
     def _commands(self):
-        return self.app.cfg.data.get("command", {}) if self.app.cfg else {}
+        if not self.app.cfg:
+            return {}
+        data = self.app.cfg.data
+        current = data.get("commands")
+        return current if isinstance(current, dict) else (
+            data.get("command", {}) if isinstance(data.get("command"), dict) else {})
 
     def refresh(self):
         self._update_table(self._commands())
@@ -10590,7 +11607,7 @@ class CommandsTab(QWidget):
                 "Use Edit to change it.")
             return
         self.app.snapshot_state()
-        commands = self.app.cfg.data.setdefault("command", {})
+        commands = self.app.cfg.data.setdefault("commands", {})
         commands[name] = {k: val for k, val in v.items() if val not in (None, "")}
         self.app.mark_dirty()
         self.refresh()
@@ -10613,7 +11630,7 @@ class CommandsTab(QWidget):
                 self, "Command", f"A command named '{newname}' already exists.")
             return
         self.app.snapshot_state()
-        commands = self.app.cfg.data.setdefault("command", {})
+        commands = self.app.cfg.data.setdefault("commands", {})
         merged = {k: val for k, val in v.items() if val not in (None, "")}
         if newname != name:
             commands.pop(name, None)
@@ -10627,10 +11644,10 @@ class CommandsTab(QWidget):
             if not name:
                 return
         self.app.snapshot_state()
-        commands = self.app.cfg.data.setdefault("command", {})
+        commands = self.app.cfg.data.setdefault("commands", {})
         commands.pop(name, None)
         if not commands:
-            self.app.cfg.data.pop("command", None)
+            self.app.cfg.data.pop("commands", None)
         self.app.mark_dirty()
         self.refresh()
 
@@ -10638,35 +11655,32 @@ class CommandsTab(QWidget):
         pass  # mutations applied live to cfg.data
 
 
-# TUI tab
+# Terminal-client settings editor (OpenCode V2 cli.json).
+#
+# V1 tui.json keys are no longer written: V2 reads the legacy file once as a
+# migration source and ignores it afterwards.  Conversion happens in
+# core.format_v2 / MainWindow._make_cli_config.
 class TuiPluginEditor(QWidget):
-    """Manage the tui.json `plugin` list + `plugin_enabled` state map.
+    """Manage V2 `plugins` directives in cli.json.
 
-    The `plugin` list entries may be plain strings or `[name, {opts}]` tuples;
-    tuple-form options are preserved verbatim. A plugin is disabled by setting
-    `plugin_enabled[name] = false` (it stays in the `plugin` list, so the
-    disabled state is remembered and can be re-enabled — mirroring the
-    settings.json PluginsTab behaviour).
+    Entries are strings (``"pkg"`` or ``"-pkg"`` to disable) or objects
+    ``{"package": ..., "options": {...}}``.  No editor-side state cache is
+    needed: disablement is expressed in the file itself.
     """
 
     def __init__(self, app):
         super().__init__()
         self.app = app
-        self.cbs = {}
-        self.state_store = TuiPluginStateStore()
         self._entry_map = {}
 
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
-
         top = QHBoxLayout()
         self.search_edit = QLineEdit()
         self.search_edit.setPlaceholderText("Search plugins...")
         self.search_edit.textChanged.connect(self._filter)
         top.addWidget(self.search_edit)
-        for text, slot in [("+ Add", self._add), ("Remove", self._remove),
-                           ("Enable All", lambda: self._set_all(True)),
-                           ("Disable All", lambda: self._set_all(False))]:
+        for text, slot in [("+ Add", self._add), ("Remove", self._remove)]:
             b = QPushButton(text)
             b.clicked.connect(slot)
             top.addWidget(b)
@@ -10681,8 +11695,7 @@ class TuiPluginEditor(QWidget):
         self.table.setSelectionMode(QTableWidget.ExtendedSelection)
         lay.addWidget(self.table)
 
-        self.status = QLabel("Disabled plugins stay enabled/disabled via the editor cache "
-                             "(no new attribute is written into tui.json).")
+        self.status = QLabel("Disabled plugins use V2 '-name' directives in cli.json.")
         self.status.setWordWrap(True)
         self.status.setStyleSheet("color: gray;")
         lay.addWidget(self.status)
@@ -10690,15 +11703,15 @@ class TuiPluginEditor(QWidget):
     @staticmethod
     def _name_of(entry):
         if isinstance(entry, str):
-            return entry
-        if isinstance(entry, list) and entry and isinstance(entry[0], str):
-            return entry[0]
+            return entry[1:] if entry.startswith("-") else entry
+        if isinstance(entry, dict) and isinstance(entry.get("package"), str):
+            return entry["package"]
         return ""
 
     @staticmethod
     def _opts_of(entry):
-        if isinstance(entry, list) and len(entry) >= 2 and isinstance(entry[1], dict):
-            return entry[1]
+        if isinstance(entry, dict) and isinstance(entry.get("options"), dict):
+            return entry["options"]
         return None
 
     @property
@@ -10706,74 +11719,31 @@ class TuiPluginEditor(QWidget):
         return self.app.cfg_tui.data if self.app.cfg_tui else {}
 
     def _entries(self):
-        plugin = self._data.get("plugin", [])
-        return plugin if isinstance(plugin, list) else []
-
-    def _cfg_path(self):
-        return self.app.cfg_tui.path if self.app.cfg_tui else None
-
-    def _active_names(self):
-        return {self._name_of(e) for e in self._entries()}
+        value = self._data.get("plugins", [])
+        return value if isinstance(value, list) else []
 
     def _is_enabled(self, name):
-        return name in self._active_names()
+        return any(not (isinstance(e, str) and e.startswith("-"))
+                   and self._name_of(e) == name for e in self._entries())
 
     def _migrate_file_flag(self):
-        """Move disabled plugins that exist in the `plugin` list into the editor
-        cache, and keep every other `plugin_enabled` entry in the file.
-
-        `plugin_enabled` is schema-valid for names the editor has no `plugin`
-        entry for (built-in TUI plugins) and for `true` values, so those must
-        survive untouched (OC-09).
-        """
-        data = self._data
-        path = self._cfg_path()
-        if path is None or not isinstance(data.get("plugin_enabled"), dict):
-            return
-        flagged = {n for n, v in data["plugin_enabled"].items() if v is False}
-        plugin = data.get("plugin", [])
-        migrated = set()
-        if flagged:
-            kept = []
-            for entry in plugin:
-                name = self._name_of(entry)
-                if name in flagged:
-                    self.state_store.set_entry(path, name, entry)
-                    migrated.add(name)
-                else:
-                    kept.append(entry)
-            if kept:
-                data["plugin"] = kept
-            else:
-                data.pop("plugin", None)
-        # Everything the editor does not own stays in the file: `true` entries,
-        # and `false` entries for names absent from the `plugin` list (built-in
-        # TUI plugins the editor cannot re-enable from here).
-        residual = {k: v for k, v in data["plugin_enabled"].items()
-                    if not (v is False and k in migrated)}
-        if residual:
-            data["plugin_enabled"] = residual
-        else:
-            data.pop("plugin_enabled", None)
+        """Compatibility no-op: plugin_enabled is a V1-only key."""
+        return
 
     def _display_entries(self):
-        path = self._cfg_path()
-        store = self.state_store.get_entries(path) if path else {}
-        active = list(self._entries())
-        active_names = {self._name_of(e) for e in active}
-        for name in sorted(store.keys()):
-            if name not in active_names:
-                active.append(store[name])
-        return active
+        entries = []
+        seen = set()
+        for entry in self._entries():
+            name = self._name_of(entry)
+            if name and name in seen:
+                continue
+            if name:
+                seen.add(name)
+            entries.append(entry)
+        return entries
 
     def refresh(self):
         self._migrate_file_flag()
-        path = self._cfg_path()
-        if path is not None:
-            active_names = self._active_names()
-            stale = [n for n in self.state_store.get_entries(path) if n in active_names]
-            if stale:
-                self.state_store.clear(path, stale)
         self._update_table(self._display_entries())
 
     def _filter(self, text):
@@ -10781,19 +11751,16 @@ class TuiPluginEditor(QWidget):
             self.refresh()
             return
         text = text.lower()
-        entries = [e for e in self._display_entries() if text in self._name_of(e).lower()]
-        self._update_table(entries)
+        self._update_table([e for e in self._display_entries()
+                            if text in self._name_of(e).lower()])
 
     def _update_table(self, entries):
         self.table.blockSignals(True)
         self.table.setRowCount(len(entries))
-        self.cbs = {}
         self._entry_map = {}
         for row, entry in enumerate(entries):
             name = self._name_of(entry)
-            opts = self._opts_of(entry)
             self._entry_map[name] = entry
-
             cb = QCheckBox()
             cb.setChecked(self._is_enabled(name))
             cb.stateChanged.connect(lambda _, n=name: self._toggle(n))
@@ -10803,90 +11770,47 @@ class TuiPluginEditor(QWidget):
             cl.setAlignment(Qt.AlignCenter)
             cl.addWidget(cb)
             self.table.setCellWidget(row, 0, cell)
-            self.cbs[name] = cb
-
             self.table.setItem(row, 1, QTableWidgetItem(name))
             self.table.setItem(row, 2, QTableWidgetItem(
-                "(custom options)" if opts is not None else ""))
+                "(options)" if self._opts_of(entry) is not None else ""))
         self.table.blockSignals(False)
         self._update_status()
 
     def _update_status(self):
         n = self.table.rowCount()
-        en = sum(1 for cb in self.cbs.values() if cb.isChecked())
+        en = sum(1 for name in self._entry_map if self._is_enabled(name))
         self.status.setText(f"{n} plugins ({en} enabled)")
 
-    def _toggle(self, name: str):
-        path = self._cfg_path()
-        if path is None:
-            return
+    def _write(self, entries):
         self.app.snapshot_state("tui")
-        entry = self._entry_map.get(name, name)
-        if self.cbs[name].isChecked():
-            plugin = self._data.setdefault("plugin", [])
-            if not isinstance(plugin, list):
-                plugin = self._data["plugin"] = []
-            if all(self._name_of(e) != name for e in plugin):
-                plugin.append(entry)
-            self.state_store.remove_entry(path, name)
+        if entries:
+            self._data["plugins"] = entries
         else:
-            plugin = [e for e in self._data.get("plugin", []) if self._name_of(e) != name]
-            if plugin:
-                self._data["plugin"] = plugin
-            else:
-                self._data.pop("plugin", None)
-            self.state_store.set_entry(path, name, entry)
+            self._data.pop("plugins", None)
         self.app.mark_dirty("tui")
-        self._update_status()
+        self.refresh()
 
-    def _set_all(self, enabled: bool):
-        path = self._cfg_path()
-        if path is None:
-            return
-        self.app.snapshot_state("tui")
-        if enabled:
-            store = self.state_store.get_entries(path)
-            plugin = self._data.setdefault("plugin", [])
-            if not isinstance(plugin, list):
-                plugin = self._data["plugin"] = []
-            active_names = {self._name_of(e) for e in plugin}
-            for name, entry in store.items():
-                if name not in active_names:
-                    plugin.append(entry)
-            self.state_store.clear(path)
+    def _toggle(self, name):
+        entries = self._entries()
+        if self._is_enabled(name):
+            entries = [e for e in entries if self._name_of(e) != name]
+            entries.append("-" + name)
         else:
-            for entry in self._data.get("plugin", []):
-                name = self._name_of(entry)
-                if name:
-                    self.state_store.set_entry(path, name, entry)
-            self._data.pop("plugin", None)
-        for cb in self.cbs.values():
-            cb.blockSignals(True)
-            cb.setChecked(enabled)
-            cb.blockSignals(False)
-        self.app.mark_dirty("tui")
-        self._update_status()
+            entries = [e for e in entries if not (
+                isinstance(e, str) and e.lstrip("-") == name)]
+            entries.append(self._entry_map.get(name, name))
+        self._write(entries)
 
     def _add(self):
-        name, ok = QInputDialog.getText(self, "Add Plugin", "Plugin (npm spec):",
-                                        QLineEdit.Normal, "@opencode/plugin-example")
+        name, ok = QInputDialog.getText(self, "Add CLI plugin", "Plugin package:",
+                                        QLineEdit.Normal, "opencode-example-plugin")
         if not ok or not name.strip():
             return
         name = name.strip()
-        all_names = {self._name_of(e) for e in self._display_entries()}
-        if name in all_names:
+        if any(self._name_of(e) == name for e in self._entries()):
             QMessageBox.warning(self, "Error", f"Plugin '{name}' already exists")
             return
-        self.app.snapshot_state("tui")
-        path = self._cfg_path()
-        if path is not None:
-            self.state_store.remove_entry(path, name)
-        plugin = self._data.setdefault("plugin", [])
-        if not isinstance(plugin, list):
-            plugin = self._data["plugin"] = []
-        plugin.append(name)
-        self.app.mark_dirty("tui")
-        self.refresh()
+        self._write(self._entries() + [name])
 
     def _remove(self):
         rows = sorted({i.row() for i in self.table.selectedItems()}, reverse=True)
@@ -10895,124 +11819,214 @@ class TuiPluginEditor(QWidget):
             return
         if not _confirm(self, "Remove Plugins", f"Remove {len(rows)} selected plugins?"):
             return
-        self.app.snapshot_state("tui")
         names = {self.table.item(r, 1).text() if self.table.item(r, 1) else "" for r in rows}
-        plugin = [e for e in self._data.get("plugin", []) if self._name_of(e) not in names]
-        if plugin:
-            self._data["plugin"] = plugin
-        else:
-            self._data.pop("plugin", None)
-        path = self._cfg_path()
-        if path is not None:
-            self.state_store.clear(path, names)
-        self.app.mark_dirty("tui")
-        self.refresh()
+        self._write([e for e in self._entries() if self._name_of(e) not in names])
 
     def collect(self, data):
-        """Leave `plugin_enabled` alone: entries the editor does not own are
-        preserved verbatim (migrated ones were already dropped on refresh)."""
-        pass
+        """Plugin edits are applied directly to cfg_tui.data by _write()."""
+        return
 
 
-class TuiTab(BaseTab):
-    """Editor for the tui.json schema."""
+class CliTab(BaseTab):
+    """Editor for the native V2 cli.json schema (terminal client only)."""
 
     def __init__(self, app):
         super().__init__(app)
         form = QFormLayout(self)
 
-        self.schema_edit = MaskedLineEdit("", field_name="schema")
-        self.schema_edit.edit.editingFinished.connect(self._t("schema"))
-        form.addRow("$schema", self.schema_edit)
+        def combo(label, options, group, parent=form):
+            w = QComboBox()
+            for text, value in options:
+                w.addItem(text, value)
+            w.currentIndexChanged.connect(self._t(group))
+            parent.addRow(label, w)
+            return w
 
-        self.theme_edit = MaskedLineEdit("", field_name="theme")
-        self.theme_edit.edit.editingFinished.connect(self._t("theme"))
-        form.addRow("Theme", self.theme_edit)
+        def check(label, group, parent=form):
+            w = QCheckBox(label)
+            w.stateChanged.connect(self._t(group))
+            parent.addRow("", w)
+            return w
 
-        self.diff_combo = QComboBox()
-        for x in ["", "auto", "stacked"]:
-            self.diff_combo.addItem(x or "(auto)", x)
-        self.diff_combo.currentIndexChanged.connect(self._t("diff"))
-        form.addRow("Diff style", self.diff_combo)
+        def spin(label, minimum, maximum, group, parent=form, special=None):
+            w = QSpinBox()
+            w.setRange(minimum, maximum)
+            if special is not None:
+                w.setSpecialValueText(special)
+            w.valueChanged.connect(self._t(group))
+            parent.addRow(label, w)
+            return w
 
-        self.mouse = QCheckBox("Enable mouse capture")
-        self.mouse.stateChanged.connect(self._t("mouse"))
-        form.addRow("Mouse", self.mouse)
+        def dspin(label, minimum, maximum, decimals, group, parent=form):
+            w = QDoubleSpinBox()
+            w.setRange(minimum, maximum)
+            w.setDecimals(decimals)
+            w.valueChanged.connect(self._t(group))
+            parent.addRow(label, w)
+            return w
 
-        self.scroll_speed = QDoubleSpinBox()
-        self.scroll_speed.setRange(0.001, 1000)
-        self.scroll_speed.setDecimals(3)
-        self.scroll_speed.setValue(1.0)
-        self.scroll_speed.valueChanged.connect(self._t("scroll"))
-        form.addRow("Scroll speed", self.scroll_speed)
+        def text(label, group, parent=form):
+            w = MaskedLineEdit("", field_name=label)
+            w.edit.editingFinished.connect(self._t(group))
+            parent.addRow(label, w)
+            return w
 
-        self.scroll_acc = QCheckBox("Enable scroll acceleration")
-        self.scroll_acc.stateChanged.connect(self._t("scroll"))
-        form.addRow("Scroll acceleration", self.scroll_acc)
+        def group_box(title):
+            box = QGroupBox(title)
+            lay = QFormLayout(box)
+            form.addRow(box)
+            return lay
 
-        self.cursor_style = QComboBox()
-        for x in ["", "block", "underline", "line", "default"]:
-            self.cursor_style.addItem(x or "(inherit)", x)
-        self.cursor_style.currentIndexChanged.connect(self._t("cursor"))
-        form.addRow("Cursor style", self.cursor_style)
+        # --- root ---
+        self.schema_edit = text("$schema", "schema")
+        self.animations = check("Animations", "animations")
+        self.highlights = check("Show release highlights", "highlights")
+        self.mouse = check("Enable mouse capture", "mouse")
 
+        # --- appearance ---
+        ap = group_box("Appearance")
+        self.theme_name = text("Theme name", "theme", ap)
+        self.theme_mode = combo("Theme mode", [("(default)", ""), ("system", "system"),
+                                                ("dark", "dark"), ("light", "light")], "theme", ap)
+        self.cursor_style = combo("Cursor style", [("(inherit)", ""), ("block", "block"),
+                                                    ("underline", "underline"), ("line", "line"),
+                                                    ("default", "default")], "cursor", ap)
         self.cursor_blink = QCheckBox("Blinking cursor")
         self.cursor_blink.stateChanged.connect(self._t("cursor"))
-        form.addRow("Cursor blinking", self.cursor_blink)
+        ap.addRow("Cursor blinking", self.cursor_blink)
 
-        self.leader_timeout = QSpinBox()
-        self.leader_timeout.setRange(0, 10**6)
-        self.leader_timeout.setSpecialValueText("(unset)")
-        self.leader_timeout.valueChanged.connect(self._t("leader"))
-        form.addRow("Leader timeout (ms)", self.leader_timeout)
+        # --- input ---
+        inp = group_box("Input / scrolling / prompt")
+        self.scroll_speed = dspin("Scroll speed", 0.001, 1000, 3, "scroll", inp)
+        self.scroll_acc = QCheckBox("Scroll acceleration")
+        self.scroll_acc.stateChanged.connect(self._t("scroll"))
+        inp.addRow("Scroll acceleration", self.scroll_acc)
+        self.prompt_editor = QCheckBox("Include active editor file")
+        self.prompt_editor.stateChanged.connect(self._t("prompt"))
+        inp.addRow("Prompt editor context", self.prompt_editor)
+        self.prompt_paste = combo("Large paste display", [("(default)", ""),
+                                                          ("compact", "compact"), ("full", "full")],
+                                  "prompt", inp)
+        self.prompt_preview = QCheckBox("Image attachment preview")
+        self.prompt_preview.stateChanged.connect(self._t("prompt"))
+        inp.addRow("Prompt image preview", self.prompt_preview)
 
-        att = QGroupBox("Attention")
-        aform = QFormLayout(att)
-        self.att_enabled = QCheckBox("Enabled")
-        self.att_enabled.stateChanged.connect(self._t("attention"))
-        aform.addRow("Enabled", self.att_enabled)
-        self.att_notif = QCheckBox("Notifications")
+        # --- session ---
+        sess = group_box("Session")
+        self.sess_sidebar = combo("Sidebar", [("(default)", ""), ("auto", "auto"),
+                                              ("hide", "hide")], "session", sess)
+        self.sess_scrollbar = QCheckBox("Transcript scrollbar")
+        self.sess_scrollbar.stateChanged.connect(self._t("session"))
+        sess.addRow("Scrollbar", self.sess_scrollbar)
+        self.sess_submit = combo("Submit scroll", [("(default)", ""), ("bottom", "bottom"),
+                                                   ("keep", "keep")], "session", sess)
+        self.sess_thinking = combo("Reasoning", [("(default)", ""), ("show", "show"),
+                                                 ("hide", "hide")], "session", sess)
+        self.sess_grouping = combo("Grouping", [("(default)", ""), ("auto", "auto"),
+                                                ("none", "none")], "session", sess)
+        self.sess_image = QCheckBox("Transcript images")
+        self.sess_image.stateChanged.connect(self._t("session"))
+        sess.addRow("Image preview", self.sess_image)
+        self.sess_tps = QCheckBox("Show tokens/second")
+        self.sess_tps.stateChanged.connect(self._t("session"))
+        sess.addRow("TPS footer", self.sess_tps)
+        self.sess_markdown = combo("Markdown", [("(default)", ""), ("source", "source"),
+                                                ("rendered", "rendered")], "session", sess)
+        self.sess_location = combo("New session location", [("(default)", ""),
+                                                            ("launch", "launch"),
+                                                            ("inherit", "inherit")], "session", sess)
+        self.sess_perms = combo("Permissions", [("(default)", ""), ("prompt", "prompt"),
+                                                ("autoaccept", "autoaccept")], "session", sess)
+
+        # --- tabs ---
+        tabs = group_box("Session tabs")
+        self.tabs_mode = combo("Mode", [("(default)", ""), ("auto", "auto"),
+                                        ("on", "on"), ("off", "off")], "tabs", tabs)
+        self.tabs_scope = combo("Scope", [("(default)", ""), ("cwd", "cwd"),
+                                          ("global", "global")], "tabs", tabs)
+        self.tabs_layout = combo("Layout", [("(default)", ""),
+                                            ("horizontal", "horizontal"),
+                                            ("vertical", "vertical")], "tabs", tabs)
+        self.tabs_indicators = combo("Indicators", [("(default)", ""),
+                                                    ("status", "status"),
+                                                    ("numbers", "numbers")], "tabs", tabs)
+
+        # --- diffs ---
+        diffs = group_box("Diffs")
+        self.diffs_source = combo("Initial scope", [("(default)", ""),
+                                                    ("branch", "branch"),
+                                                    ("committed", "committed"),
+                                                    ("working", "working"),
+                                                    ("turn", "turn")], "diffs", diffs)
+        self.diffs_wrap = combo("Wrap", [("(default)", ""), ("word", "word"),
+                                         ("none", "none")], "diffs", diffs)
+        self.diffs_tree = QCheckBox("Show file tree")
+        self.diffs_tree.stateChanged.connect(self._t("diffs"))
+        diffs.addRow("File tree", self.diffs_tree)
+        self.diffs_single = QCheckBox("Only selected patch")
+        self.diffs_single.stateChanged.connect(self._t("diffs"))
+        diffs.addRow("Single patch", self.diffs_single)
+        self.diffs_view = combo("View", [("(default)", ""), ("auto", "auto"),
+                                         ("split", "split"), ("unified", "unified")],
+                                "diffs", diffs)
+
+        # --- attention ---
+        att = group_box("Alerts")
+        self.att_notif = QCheckBox("System notifications")
         self.att_notif.stateChanged.connect(self._t("attention"))
-        aform.addRow("Notifications", self.att_notif)
-        self.att_sound = QCheckBox("Sound")
+        att.addRow("Notifications", self.att_notif)
+        self.att_sound = QCheckBox("Attention sounds")
         self.att_sound.stateChanged.connect(self._t("attention"))
-        aform.addRow("Sound", self.att_sound)
-        self.att_volume = QDoubleSpinBox()
-        self.att_volume.setRange(0, 1)
-        self.att_volume.setDecimals(2)
-        self.att_volume.setValue(0.4)
-        self.att_volume.valueChanged.connect(self._t("attention"))
-        aform.addRow("Volume", self.att_volume)
-        form.addRow(att)
+        att.addRow("Sound", self.att_sound)
+        self.att_volume = dspin("Volume", 0, 1, 2, "attention", att)
+        self.att_pack = text("Sound pack", "attention", att)
 
-        self.prompt_h = QSpinBox()
-        self.prompt_h.setRange(0, 10**6)
-        self.prompt_h.setSpecialValueText("(unset)")
-        self.prompt_h.valueChanged.connect(self._t("prompt"))
-        form.addRow("Prompt max height", self.prompt_h)
+        # --- terminal / mini ---
+        term = group_box("Terminal")
+        self.term_title = QCheckBox("Update terminal title")
+        self.term_title.stateChanged.connect(self._t("terminal"))
+        term.addRow("Title", self.term_title)
+        self.term_copy = combo("Copy on selection", [("(default)", ""),
+                                                     ("manual", "manual"),
+                                                     ("select", "select")], "terminal", term)
 
-        # max_width is `int > 0 | "auto"`; 0 stays "(unset)" and a checkbox
-        # selects the literal "auto" value (OC-15).
-        pw_row = QWidget()
-        pw_lay = QHBoxLayout(pw_row)
-        pw_lay.setContentsMargins(0, 0, 0, 0)
-        self.prompt_w = QSpinBox()
-        self.prompt_w.setRange(0, 10**6)
-        self.prompt_w.setSpecialValueText("(unset)")
-        self.prompt_w.valueChanged.connect(self._t("prompt"))
-        pw_lay.addWidget(self.prompt_w)
-        self.prompt_w_auto = QCheckBox("auto")
-        self.prompt_w_auto.toggled.connect(self._t("prompt"))
-        pw_lay.addWidget(self.prompt_w_auto)
-        self.prompt_w_auto.toggled.connect(self.prompt_w.setDisabled)
-        form.addRow("Prompt max width", pw_row)
+        mini = group_box("Mini interface")
+        for key, label in (("thinking", "Reasoning"), ("tools", "Tool calls"),
+                           ("shell_output", "Shell output"), ("turn_summary", "Turn summary"),
+                           ("footer", "Footer"), ("splash", "Splash")):
+            w = combo(label, [("(default)", ""), ("show", "show"), ("hide", "hide")],
+                      "mini", mini)
+            setattr(self, "mini_" + key, w)
+        self.mini_spinner = text("Work spinner", "mini", mini)
+        self.mini_mono = QCheckBox("Monochrome output")
+        self.mini_mono.stateChanged.connect(self._t("mini"))
+        mini.addRow("Monochrome", self.mini_mono)
+        self.mini_replay = QCheckBox("Replay history")
+        self.mini_replay.stateChanged.connect(self._t("mini"))
+        mini.addRow("Replay", self.mini_replay)
+        self.mini_limit = spin("Replay limit", 0, 10**6, "mini", mini, "(unset)")
 
+        # --- keybinds / plugins / debug ---
+        kb = group_box("Keybindings")
+        self.leader_key = text("Leader key", "keybinds", kb)
+        self.leader_timeout = spin("Leader timeout (ms)", 0, 10**6, "leader", kb, "(unset)")
+        kb.addRow(QLabel("Other command bindings: edit 'keybinds' in Raw JSON."))
+
+        pl = group_box("CLI plugins")
         self.plugins = TuiPluginEditor(app)
-        form.addRow("Plugins", self.plugins)
+        pl.addRow(self.plugins)
 
-        info = QLabel("The `keybinds` map is edited in the Raw JSON tab.")
-        info.setWordWrap(True)
-        form.addRow(info)
+        dbg = group_box("Debug / experiments")
+        self.debug_devtools = QCheckBox("DevTools bar")
+        self.debug_devtools.stateChanged.connect(self._t("debug"))
+        dbg.addRow("DevTools", self.debug_devtools)
+        self.debug_timing = QCheckBox("First-draw timing")
+        self.debug_timing.stateChanged.connect(self._t("debug"))
+        dbg.addRow("Timing", self.debug_timing)
+        self.debug_tokens = combo("Turn tokens", [("(unset)", ""), ("off", False),
+                                                  ("on", True), ("verbose", "verbose")],
+                                  "debug", dbg)
+        dbg.addRow(QLabel("experimental / keybinds / attention.sounds: Raw JSON."))
 
     def _t(self, group):
         def _h(*_):
@@ -11020,145 +12034,245 @@ class TuiTab(BaseTab):
             self.app.mark_dirty("tui")
         return _h
 
+    @staticmethod
+    def _node(data, key):
+        node = data.get(key)
+        return dict(node) if isinstance(node, dict) else {}
+
+    def _toggle_group(self, name):
+        return name in self._touched
+
+    def _put_node(self, data, key, node):
+        self._put(data, key, node or None, None)
+
+    def _collect_shows(self, node, prefix="mini_"):
+        for key in ("thinking", "tools", "shell_output", "turn_summary", "footer", "splash"):
+            self._put(node, key, getattr(self, prefix + key).currentData() or "", "")
+
     def refresh(self):
         data = self.app.cfg_tui.data if self.app.cfg_tui else {}
         self.schema_edit.set_value(data.get("$schema", ""))
-        self.theme_edit.set_value(data.get("theme", ""))
-        self._set_combo(self.diff_combo, data.get("diff_style", ""), 0)
+        self._set_checked(self.animations, data.get("animations", False))
+        self._set_checked(self.highlights, data.get("highlights", True))
         self._set_checked(self.mouse, data.get("mouse", True))
-        self._set_double(self.scroll_speed, data.get("scroll_speed", 1.0))
-        acc = data.get("scroll_acceleration") if isinstance(data.get("scroll_acceleration"), dict) else {}
-        self._set_checked(self.scroll_acc, acc.get("enabled", False))
+
+        theme = data.get("theme") if isinstance(data.get("theme"), dict) else {}
+        self._set_text(self.theme_name.edit, theme.get("name", ""))
+        self._set_combo(self.theme_mode, theme.get("mode", ""), 0)
         cursor = data.get("cursor") if isinstance(data.get("cursor"), dict) else {}
         self._set_combo(self.cursor_style, cursor.get("style", ""), 0)
         self._set_checked(self.cursor_blink, cursor.get("blinking", False))
-        self._set_spin(self.leader_timeout, data.get("leader_timeout"))
+
+        scroll = data.get("scroll") if isinstance(data.get("scroll"), dict) else {}
+        self._set_double(self.scroll_speed, scroll.get("speed", 1.0))
+        self._set_checked(self.scroll_acc, scroll.get("acceleration", False))
+        prompt = data.get("prompt") if isinstance(data.get("prompt"), dict) else {}
+        self._set_checked(self.prompt_editor, prompt.get("editor", False))
+        self._set_combo(self.prompt_paste, prompt.get("paste", ""), 0)
+        self._set_checked(self.prompt_preview, prompt.get("image_preview", True))
+
+        for key, widget in (
+            ("sidebar", self.sess_sidebar), ("submit_scroll", self.sess_submit),
+            ("thinking", self.sess_thinking), ("grouping", self.sess_grouping),
+            ("markdown", self.sess_markdown), ("new_location", self.sess_location),
+            ("permissions", self.sess_perms)):
+            self._set_combo(widget, (data.get("session") or {}).get(key, ""), 0)
+        session = data.get("session") if isinstance(data.get("session"), dict) else {}
+        for key, widget in (("scrollbar", self.sess_scrollbar),
+                            ("image_preview", self.sess_image), ("tps", self.sess_tps)):
+            self._set_checked(widget, session.get(key, False))
+
+        tabs = data.get("tabs") if isinstance(data.get("tabs"), dict) else {}
+        for key, widget in (("mode", self.tabs_mode), ("scope", self.tabs_scope),
+                            ("layout", self.tabs_layout), ("indicators", self.tabs_indicators)):
+            self._set_combo(widget, tabs.get(key, ""), 0)
+
+        diffs = data.get("diffs") if isinstance(data.get("diffs"), dict) else {}
+        for key, widget in (("source", self.diffs_source), ("wrap", self.diffs_wrap),
+                            ("view", self.diffs_view)):
+            self._set_combo(widget, diffs.get(key, ""), 0)
+        self._set_checked(self.diffs_tree, diffs.get("tree", True))
+        self._set_checked(self.diffs_single, diffs.get("single", False))
+
         att = data.get("attention") if isinstance(data.get("attention"), dict) else {}
-        self._set_checked(self.att_enabled, att.get("enabled", False))
         self._set_checked(self.att_notif, att.get("notifications", False))
         self._set_checked(self.att_sound, att.get("sound", False))
         self._set_double(self.att_volume, att.get("volume", 0.4))
-        prompt = data.get("prompt") if isinstance(data.get("prompt"), dict) else {}
-        self._set_spin(self.prompt_h, prompt.get("max_height"))
-        pw = prompt.get("max_width")
-        is_auto = pw == "auto"
-        self.prompt_w_auto.blockSignals(True)
-        self.prompt_w_auto.setChecked(is_auto)
-        self.prompt_w_auto.blockSignals(False)
-        self.prompt_w.setDisabled(is_auto)
-        self._set_spin(self.prompt_w, None if is_auto else pw)
+        self._set_text(self.att_pack.edit, att.get("sound_pack", ""))
+
+        term = data.get("terminal") if isinstance(data.get("terminal"), dict) else {}
+        self._set_checked(self.term_title, term.get("title", True))
+        self._set_combo(self.term_copy, term.get("copy", ""), 0)
+
+        mini = data.get("mini") if isinstance(data.get("mini"), dict) else {}
+        for key in ("thinking", "tools", "shell_output", "turn_summary", "footer", "splash"):
+            self._set_combo(getattr(self, "mini_" + key), mini.get(key, ""), 0)
+        self._set_text(self.mini_spinner.edit, mini.get("work_spinner", ""))
+        self._set_checked(self.mini_mono, mini.get("mono", False))
+        self._set_checked(self.mini_replay, mini.get("replay", True))
+        self._set_spin(self.mini_limit, mini.get("replay_limit"))
+
+        keybinds = data.get("keybinds") if isinstance(data.get("keybinds"), dict) else {}
+        self._set_text(self.leader_key.edit, keybinds.get("leader", ""))
+        self._set_spin(self.leader_timeout, (data.get("leader") or {}).get("timeout"))
+
+        debug = data.get("debug") if isinstance(data.get("debug"), dict) else {}
+        self._set_checked(self.debug_devtools, debug.get("devtools", False))
+        self._set_checked(self.debug_timing, debug.get("timing", False))
+        self._set_combo(self.debug_tokens, debug.get("turn_tokens", ""), 0)
         self.plugins.refresh()
 
     def collect(self, data):
         if "schema" in self._touched:
-            v = self.schema_edit.value()
-            data["$schema"] = v if v else None
-            if not v:
-                data.pop("$schema", None)
+            self._put(data, "$schema", self.schema_edit.value(), "")
+        for key, widget in (("animations", self.animations),
+                            ("highlights", self.highlights), ("mouse", self.mouse)):
+            if key in self._touched:
+                data[key] = widget.isChecked()
+
         if "theme" in self._touched:
-            self._put(data, "theme", self.theme_edit.value(), "")
-        if "diff" in self._touched:
-            self._put(data, "diff_style", self.diff_combo.currentData() or "", "")
-        if "mouse" in self._touched:
-            data["mouse"] = self.mouse.isChecked()
-        if "scroll" in self._touched:
-            self._put(data, "scroll_speed", self.scroll_speed.value(), 1.0)
-            self._put(data, "scroll_acceleration",
-                      {"enabled": self.scroll_acc.isChecked()} if self.scroll_acc.isChecked() else None, None)
+            node = self._node(data, "theme")
+            self._put(node, "name", self.theme_name.value(), "")
+            self._put(node, "mode", self.theme_mode.currentData() or "", "")
+            self._put_node(data, "theme", node)
         if "cursor" in self._touched:
-            cursor = data.setdefault("cursor", {})
-            self._put(cursor, "style", self.cursor_style.currentData() or "", "")
-            self._put(cursor, "blinking", self.cursor_blink.isChecked(), False)
-            if not cursor:
-                data.pop("cursor", None)
-        if "leader" in self._touched:
-            self._put(data, "leader_timeout", self.leader_timeout.value() or None, None)
-        if "attention" in self._touched:
-            att = data.setdefault("attention", {})
-            self._put(att, "enabled", self.att_enabled.isChecked(), False)
-            self._put(att, "notifications", self.att_notif.isChecked(), False)
-            self._put(att, "sound", self.att_sound.isChecked(), False)
-            self._put(att, "volume", self.att_volume.value(), 0.4)
-            if not att:
-                data.pop("attention", None)
+            node = self._node(data, "cursor")
+            self._put(node, "style", self.cursor_style.currentData() or "", "")
+            node["blinking"] = self.cursor_blink.isChecked()
+            self._put_node(data, "cursor", node)
+        if "scroll" in self._touched:
+            node = self._node(data, "scroll")
+            node["speed"] = self.scroll_speed.value()
+            node["acceleration"] = self.scroll_acc.isChecked()
+            self._put_node(data, "scroll", node)
         if "prompt" in self._touched:
-            prompt = data.setdefault("prompt", {})
-            self._put(prompt, "max_height", self.prompt_h.value() or None, None)
-            if self.prompt_w_auto.isChecked():
-                prompt["max_width"] = "auto"
-            else:
-                self._put(prompt, "max_width", self.prompt_w.value() or None, None)
-            if not prompt:
-                data.pop("prompt", None)
-        self.plugins.collect(data)
+            node = self._node(data, "prompt")
+            node["editor"] = self.prompt_editor.isChecked()
+            self._put(node, "paste", self.prompt_paste.currentData() or "", "")
+            node["image_preview"] = self.prompt_preview.isChecked()
+            self._put_node(data, "prompt", node)
+        if "session" in self._touched:
+            node = self._node(data, "session")
+            for key, widget in (("sidebar", self.sess_sidebar),
+                                ("submit_scroll", self.sess_submit),
+                                ("thinking", self.sess_thinking),
+                                ("grouping", self.sess_grouping),
+                                ("markdown", self.sess_markdown),
+                                ("new_location", self.sess_location),
+                                ("permissions", self.sess_perms)):
+                self._put(node, key, widget.currentData() or "", "")
+            for key, widget in (("scrollbar", self.sess_scrollbar),
+                                ("image_preview", self.sess_image), ("tps", self.sess_tps)):
+                node[key] = widget.isChecked()
+            self._put_node(data, "session", node)
+        if "tabs" in self._touched:
+            node = self._node(data, "tabs")
+            for key, widget in (("mode", self.tabs_mode), ("scope", self.tabs_scope),
+                                ("layout", self.tabs_layout),
+                                ("indicators", self.tabs_indicators)):
+                self._put(node, key, widget.currentData() or "", "")
+            node.pop("enabled", None)  # V1 boolean alias is not written
+            self._put_node(data, "tabs", node)
+        if "diffs" in self._touched:
+            node = self._node(data, "diffs")
+            for key, widget in (("source", self.diffs_source), ("wrap", self.diffs_wrap),
+                                ("view", self.diffs_view)):
+                self._put(node, key, widget.currentData() or "", "")
+            node["tree"] = self.diffs_tree.isChecked()
+            node["single"] = self.diffs_single.isChecked()
+            self._put_node(data, "diffs", node)
+        if "attention" in self._touched:
+            node = self._node(data, "attention")
+            node["notifications"] = self.att_notif.isChecked()
+            node["sound"] = self.att_sound.isChecked()
+            node["volume"] = self.att_volume.value()
+            self._put(node, "sound_pack", self.att_pack.value(), "")
+            self._put_node(data, "attention", node)
+        if "terminal" in self._touched:
+            node = self._node(data, "terminal")
+            node["title"] = self.term_title.isChecked()
+            self._put(node, "copy", self.term_copy.currentData() or "", "")
+            self._put_node(data, "terminal", node)
+        if "mini" in self._touched:
+            node = self._node(data, "mini")
+            self._collect_shows(node)
+            self._put(node, "work_spinner", self.mini_spinner.value(), "")
+            node["mono"] = self.mini_mono.isChecked()
+            node["replay"] = self.mini_replay.isChecked()
+            self._put(node, "replay_limit", self.mini_limit.value() or None, None)
+            self._put_node(data, "mini", node)
+        if "keybinds" in self._touched:
+            node = self._node(data, "keybinds")
+            self._put(node, "leader", self.leader_key.value(), "")
+            self._put_node(data, "keybinds", node)
+        if "leader" in self._touched:
+            node = self._node(data, "leader")
+            self._put(node, "timeout", self.leader_timeout.value() or None, None)
+            self._put_node(data, "leader", node)
+        if "debug" in self._touched:
+            node = self._node(data, "debug")
+            node["devtools"] = self.debug_devtools.isChecked()
+            node["timing"] = self.debug_timing.isChecked()
+            self._put(node, "turn_tokens", self.debug_tokens.currentData(), "")
+            self._put_node(data, "debug", node)
         self._touched.clear()
 
 
-# General tab
+# Backwards-compatible alias used by older callers/tests.
+TuiTab = CliTab
+# General tab — native V2 opencode.json scalars.
 class GeneralTab(QWidget):
-    """Enhanced general tab with validation"""
+    """V2 general settings; V1-only fields are shown as migration hints."""
 
     def __init__(self, app):
         super().__init__()
         self.app = app
-
         layout = QFormLayout(self)
 
-        # Schema
         self.schema_edit = MaskedLineEdit("", field_name="schema")
         self.schema_edit.edit.editingFinished.connect(self.app.mark_dirty)
         layout.addRow("$schema", self.schema_edit)
 
-        # Autoupdate: absent | false | true | "notify"
-        self.autoupdate_combo = QComboBox()
-        for label, val in [("(default)", "__absent__"), ("Off (false)", False),
-                           ("On (true)", True), ('Notify ("notify")', "notify")]:
-            self.autoupdate_combo.addItem(label, val)
-        self.autoupdate_combo.currentIndexChanged.connect(self.app.mark_dirty)
-        layout.addRow("Autoupdate", self.autoupdate_combo)
+        # V2 `update`: false -> "disable", true -> "auto", "notify" -> "notify".
+        self.update_combo = QComboBox()
+        for label, val in [("(default)", "__absent__"), ("Disable (false)", "disable"),
+                           ("Notify", "notify"), ("Auto (true)", "auto")]:
+            self.update_combo.addItem(label, val)
+        self.update_combo.currentIndexChanged.connect(self.app.mark_dirty)
+        layout.addRow("Update checks", self.update_combo)
 
-        # Default model
         self.model_edit = MaskedLineEdit("", field_name="model")
         self.model_edit.edit.editingFinished.connect(self.app.mark_dirty)
         layout.addRow("Default Model", self.model_edit)
 
-        # Small model
+        # V2 small model is agents.title.model.
         self.small_model_edit = MaskedLineEdit("", field_name="small_model")
         self.small_model_edit.edit.editingFinished.connect(self.app.mark_dirty)
-        layout.addRow("Small Model", self.small_model_edit)
+        layout.addRow("Title Model (agents.title.model)", self.small_model_edit)
 
-        # Default agent
         self.default_agent_edit = MaskedLineEdit("", field_name="default_agent")
         self.default_agent_edit.edit.editingFinished.connect(self.app.mark_dirty)
         layout.addRow("Default Agent", self.default_agent_edit)
 
-        # Subagent depth: -1 is '(default)'; 0 is a distinct, schema-valid value
-        self.subagent_depth = QSpinBox()
-        self.subagent_depth.setRange(-1, 100)
-        self.subagent_depth.setSpecialValueText("(default)")
-        self.subagent_depth.valueChanged.connect(self._depth_changed)
-        layout.addRow("Subagent Depth", self.subagent_depth)
+        self.depth = QSpinBox()
+        self.depth.setRange(-1, 100)
+        self.depth.setSpecialValueText("(default)")
+        self.depth.valueChanged.connect(self._depth_changed)
+        layout.addRow("Subagent Depth (experimental)", self.depth)
         self._depth_touched = False
 
-        # Username
         self.username_edit = MaskedLineEdit("", field_name="username")
         self.username_edit.edit.editingFinished.connect(self.app.mark_dirty)
         layout.addRow("Username", self.username_edit)
 
-        # Shell
+        self.timezone_edit = MaskedLineEdit("", field_name="timezone")
+        self.timezone_edit.edit.editingFinished.connect(self.app.mark_dirty)
+        layout.addRow("Timezone", self.timezone_edit)
+
         self.shell_edit = MaskedLineEdit("", field_name="shell")
         self.shell_edit.edit.editingFinished.connect(self.app.mark_dirty)
         layout.addRow("Shell", self.shell_edit)
 
-        # Log level
-        self.loglevel_combo = QComboBox()
-        for label, val in [("(default)", ""), ("DEBUG", "DEBUG"), ("INFO", "INFO"),
-                           ("WARN", "WARN"), ("ERROR", "ERROR")]:
-            self.loglevel_combo.addItem(label, val)
-        self.loglevel_combo.currentIndexChanged.connect(self.app.mark_dirty)
-        layout.addRow("Log Level", self.loglevel_combo)
-
-        # Share
         self.share_combo = QComboBox()
         for label, val in [("(default)", ""), ("manual", "manual"),
                            ("auto", "auto"), ("disabled", "disabled")]:
@@ -11166,28 +12280,16 @@ class GeneralTab(QWidget):
         self.share_combo.currentIndexChanged.connect(self.app.mark_dirty)
         layout.addRow("Share", self.share_combo)
 
-        # Snapshot (experimental)
-        self.snapshot_check = QCheckBox("Enable snapshot caching")
+        self.snapshot_check = QCheckBox("Enable snapshots")
         self.snapshot_check.stateChanged.connect(self._snapshot_changed)
-        layout.addRow("Snapshot", self.snapshot_check)
+        layout.addRow("Snapshots", self.snapshot_check)
         self._snapshot_touched = False
 
-        # Disabled providers
-        self.disabled_providers = StringListEdit(app, ["disabled_providers"], "provider")
-        layout.addRow("Disabled Providers", self.disabled_providers)
-
-        # Enabled providers
-        self.enabled_providers = StringListEdit(app, ["enabled_providers"], "provider")
-        layout.addRow("Enabled Providers", self.enabled_providers)
-
-        # Info
-        info_label = QLabel(
-            "Runtime, agents, commands, providers, MCP, plugins, permission and "
-            "TUI settings have their own tabs. Remaining options are editable in "
-            "the Raw JSON tab."
-        )
-        info_label.setWordWrap(True)
-        layout.addRow(info_label)
+        layout.addRow(QLabel(
+            "logLevel, server, provider filters and top-level subagent_depth are "
+            "V1-only. Use Tools → Universal Config Converter to migrate them."))
+        layout.addRow(QLabel(
+            "enterprise, automations and remaining options are editable in the Raw JSON tab."))
 
     def _depth_changed(self):
         self._depth_touched = True
@@ -11198,102 +12300,100 @@ class GeneralTab(QWidget):
         self.app.mark_dirty()
 
     def refresh(self):
-        """Refresh fields with current data (signals blocked so programmatic
-        population does not mark the document dirty)."""
         data = self.app.cfg.data if self.app.cfg else {}
         self.schema_edit.set_value(data.get("$schema", ""))
-        au = data.get("autoupdate")
-        if au is False:
-            idx = 1
-        elif au is True:
-            idx = 2
-        elif au == "notify":
-            idx = 3
-        else:
-            idx = 0
-        self.autoupdate_combo.blockSignals(True)
-        self.autoupdate_combo.setCurrentIndex(idx)
-        self.autoupdate_combo.blockSignals(False)
+
+        update = data.get("update")
+        if update is None and "autoupdate" in data:
+            old = data["autoupdate"]
+            update = {False: "disable", True: "auto", "notify": "notify"}.get(old)
+        idx = self.update_combo.findData(update if update in ("disable", "notify", "auto")
+                                         else "__absent__")
+        self.update_combo.blockSignals(True)
+        self.update_combo.setCurrentIndex(idx if idx >= 0 else 0)
+        self.update_combo.blockSignals(False)
+
         self.model_edit.set_value(data.get("model", ""))
-        self.small_model_edit.set_value(data.get("small_model", ""))
+        title = data.get("agents")
+        title_model = title.get("title", {}).get("model", "") if isinstance(title, dict) else ""
+        self.small_model_edit.set_value(title_model or data.get("small_model", ""))
         self.default_agent_edit.set_value(data.get("default_agent", ""))
+
         self._depth_touched = False
-        self.subagent_depth.blockSignals(True)
-        depth = data.get("subagent_depth")
-        self.subagent_depth.setValue(
-            int(depth) if isinstance(depth, int) and not isinstance(depth, bool)
-            and depth >= 0 else -1)
-        self.subagent_depth.blockSignals(False)
+        depth = data.get("experimental", {}).get("subagent_depth")
+        if depth is None:
+            depth = data.get("subagent_depth")
+        self.depth.blockSignals(True)
+        self.depth.setValue(int(depth) if isinstance(depth, int) and not isinstance(depth, bool)
+                            and depth >= 0 else -1)
+        self.depth.blockSignals(False)
+
         self.username_edit.set_value(data.get("username", ""))
+        self.timezone_edit.set_value(data.get("timezone", ""))
         self.shell_edit.set_value(data.get("shell", ""))
-        ll = data.get("logLevel", "")
-        ll_idx = self.loglevel_combo.findData(ll)
-        self.loglevel_combo.blockSignals(True)
-        self.loglevel_combo.setCurrentIndex(ll_idx if ll_idx >= 0 else 0)
-        self.loglevel_combo.blockSignals(False)
-        sh = data.get("share")
-        sh_idx = self.share_combo.findData(sh if isinstance(sh, str) else "")
+        sh_idx = self.share_combo.findData(data.get("share") if isinstance(data.get("share"), str) else "")
         self.share_combo.blockSignals(True)
         self.share_combo.setCurrentIndex(sh_idx if sh_idx >= 0 else 0)
         self.share_combo.blockSignals(False)
+
         self._snapshot_touched = False
         self.snapshot_check.blockSignals(True)
-        # snapshot defaults to true, so an absent key must show as enabled
-        self.snapshot_check.setChecked(data.get("snapshot") is not False)
+        self.snapshot_check.setChecked(data.get("snapshots", data.get("snapshot", True)) is not False)
         self.snapshot_check.blockSignals(False)
-        self.disabled_providers.refresh()
-        self.enabled_providers.refresh()
 
     def collect(self, data: dict):
-        """Collect data from UI (struct-tab, so combos always round-trip)."""
         if self.schema_edit.value():
             data["$schema"] = self.schema_edit.value()
-
-        au = self.autoupdate_combo.currentData()
-        if au == "__absent__":
-            data.pop("autoupdate", None)
         else:
-            data["autoupdate"] = au
+            data.pop("$schema", None)
 
-        for key, edit in [
-            ("model", self.model_edit),
-            ("small_model", self.small_model_edit),
-            ("default_agent", self.default_agent_edit),
-            ("username", self.username_edit),
-            ("shell", self.shell_edit),
-        ]:
+        choice = self.update_combo.currentData()
+        if choice == "__absent__":
+            data.pop("update", None)
+        else:
+            data["update"] = choice
+        data.pop("autoupdate", None)
+
+        for key, edit in (("model", self.model_edit),
+                          ("default_agent", self.default_agent_edit),
+                          ("username", self.username_edit),
+                          ("timezone", self.timezone_edit),
+                          ("shell", self.shell_edit)):
             value = edit.value()
             if value:
                 data[key] = value
             else:
                 data.pop(key, None)
 
+        title_model = self.small_model_edit.value()
+        agents = data.get("agents")
+        if title_model and isinstance(agents, dict):
+            title = agents.get("title")
+            if not isinstance(title, dict):
+                title = agents["title"] = {}
+            title["model"] = title_model
+        elif isinstance(agents, dict) and isinstance(agents.get("title"), dict):
+            agents["title"].pop("model", None)
+        data.pop("small_model", None)
+
         if self._depth_touched:
-            # -1 is '(default)'; 0 is a real, schema-valid depth
-            if self.subagent_depth.value() >= 0:
-                data["subagent_depth"] = self.subagent_depth.value()
-            else:
-                data.pop("subagent_depth", None)
+            exp = data.setdefault("experimental", {})
+            if isinstance(exp, dict):
+                if self.depth.value() >= 0:
+                    exp["subagent_depth"] = self.depth.value()
+                else:
+                    exp.pop("subagent_depth", None)
+            data.pop("subagent_depth", None)
 
-        ll = self.loglevel_combo.currentData()
-        if ll:
-            data["logLevel"] = ll
-        else:
-            data.pop("logLevel", None)
-
-        sh = self.share_combo.currentData()
-        if sh:
-            data["share"] = sh
+        share = self.share_combo.currentData()
+        if share:
+            data["share"] = share
         else:
             data.pop("share", None)
 
         if self._snapshot_touched:
-            # snapshot defaults to true, so "off" must be written as false.
-            data["snapshot"] = self.snapshot_check.isChecked()
-
-        self.disabled_providers.collect(data)
-        self.enabled_providers.collect(data)
-
+            data["snapshots"] = self.snapshot_check.isChecked()
+            data.pop("snapshot", None)
 # Raw JSON tab and shared confirm helper
 class RawJsonTab(QWidget):
     """Enhanced raw JSON editor with validation and formatting"""
@@ -11308,7 +12408,7 @@ class RawJsonTab(QWidget):
         toolbar = QHBoxLayout()
         self.file_combo = QComboBox()
         self.file_combo.addItem("opencode.json", "opencode")
-        self.file_combo.addItem("tui.json", "tui")
+        self.file_combo.addItem("cli.json", "tui")
         self.file_combo.currentIndexChanged.connect(self._switch_file)
         toolbar.addWidget(QLabel(" Raw: "))
         toolbar.addWidget(self.file_combo)
@@ -11464,19 +12564,23 @@ def _confirm(parent, title: str, text: str) -> bool:
 # opencode adapter: registers the built-in opencode/tui config surface with the
 # adapter registry. Kept as a distinct module so a second agent (openclaude, …)
 # lives in its own sibling adapter module without touching this one or core.
+#
+# OpenCode V2: server/project settings stay in opencode.json(c); terminal client
+# settings moved from layered tui.json(c) to one global cli.json.  The internal
+# kind name "tui" is kept for backwards compatibility with undo/raw plumbing.
 
 def _opencode_targets(cwd):
     home = Path.home()
     proj_dir = cwd / ".opencode"
+    config_dir = home / ".config" / "opencode"
     return [
-        ("Global opencode.json", home / ".config" / "opencode" / "opencode.json", "opencode"),
+        ("Global opencode.json", config_dir / "opencode.json", "opencode"),
         ("Project opencode.json",
          (proj_dir / "opencode.json") if (proj_dir / "opencode.json").exists() else (cwd / "opencode.json"),
          "opencode"),
-        ("Global tui.json", home / ".config" / "opencode" / "tui.json", "tui"),
-        ("Project tui.json",
-         (proj_dir / "tui.json") if (proj_dir / "tui.json").exists() else (cwd / "tui.json"),
-         "tui"),
+        ("System opencode.json (read-only)", Path("/etc/opencode/opencode.json"), "opencode"),
+        ("Global cli.json (V2)", config_dir / "cli.json", "tui"),
+        ("Legacy global tui.json (read-only)", config_dir / "tui.json", "tui"),
     ]
 
 
@@ -11494,11 +12598,12 @@ def _opencode_make_tabs(win):
     win.tab_mcp = McpTab(win)
     win.tab_plugins = PluginsTab(win)
     win.tab_permission = PermissionTab(win)
-    win.tab_tui = TuiTab(win)
+    win.tab_policies = PoliciesTab(win)
+    win.tab_tui = CliTab(win)
     win.tab_raw = RawJsonTab(win)
     win._oc_tabs = [win.tab_general, win.tab_runtime, win.tab_agents,
                     win.tab_commands, win.tab_providers, win.tab_mcp,
-                    win.tab_plugins, win.tab_permission]
+                    win.tab_plugins, win.tab_permission, win.tab_policies]
     return [
         (win.tab_general, "General", "opencode"),
         (win.tab_runtime, "Runtime", "opencode"),
@@ -11508,7 +12613,8 @@ def _opencode_make_tabs(win):
         (win.tab_mcp, "MCP Servers", "opencode"),
         (win.tab_plugins, "Plugins", "opencode"),
         (win.tab_permission, "Permissions", "opencode"),
-        (win.tab_tui, "TUI", "tui"),
+        (win.tab_policies, "Policies", "opencode"),
+        (win.tab_tui, "CLI / TUI", "tui"),
         (win.tab_raw, "Raw JSON", None),
     ]
 
@@ -11518,11 +12624,11 @@ OPENCODE_ADAPTER = register_adapter(AdapterSpec(
     app_title=APP_NAME,
     version=APP_VERSION,
     kinds=["opencode", "tui"],
-    known_keys={"opencode": OPENCODE_KEYS, "generic": OPENCODE_KEYS, "tui": TUI_KEYS},
-    raw_files=[("opencode.json", "opencode"), ("tui.json", "tui")],
+    known_keys={"opencode": OPENCODE_V2_KEYS, "generic": OPENCODE_V2_KEYS, "tui": CLI_KEYS},
+    raw_files=[("opencode.json", "opencode"), ("cli.json", "tui")],
     targets_fn=_opencode_targets,
     make_tabs_fn=_opencode_make_tabs,
-    capabilities={"providers", "mcp", "plugins", "catalog", "tui", "runtime"},
+    capabilities={"providers", "mcp", "plugins", "catalog", "tui", "runtime", "policies"},
 ))
 # openclaude config constants.
 #
@@ -14408,15 +15514,36 @@ class MainWindow(QMainWindow):
 
     def _paths_for_mode(self, mode: str, project: Path = None) -> tuple:
         home = Path.home()
+        config_dir = home / ".config" / "opencode"
         if mode == "global":
-            oc = home / ".config" / "opencode" / "opencode.json"
-            tui = home / ".config" / "opencode" / "tui.json"
+            oc = config_dir / "opencode.json"
         else:
             proj = project or self.cwd
             dot_oc = proj / ".opencode"
             oc = (dot_oc / "opencode.json") if (dot_oc / "opencode.json").exists() else (proj / "opencode.json")
-            tui = (dot_oc / "tui.json") if (dot_oc / "tui.json").exists() else (proj / "tui.json")
-        return oc, tui
+        # V2 has no project-local client config: cli.json is always global.
+        return oc, config_dir / "cli.json"
+
+    def _make_cli_config(self, cli_path: Path):
+        """Load cli.json, or migrate a legacy global tui.json into memory.
+
+        The legacy file is never written back.  A migrated config starts dirty
+        so the next Save creates the V2 cli.json next to it.
+        """
+        cfg = ConfigFile(cli_path, "tui")
+        cfg.legacy_tui = False
+        self._legacy_cli_notes = []
+        if cli_path.exists():
+            cfg.load()
+            return cfg
+        legacy = cli_path.parent / "tui.json"
+        if legacy.exists():
+            old = ConfigFile(legacy, "tui")
+            if old.load() and isinstance(old.data, dict):
+                cfg.data, self._legacy_cli_notes = convert_tui_to_cli(old.data)
+                cfg.legacy_tui = True
+                cfg.error = None
+        return cfg
 
     def _load_global(self):
         self.mode = "global"
@@ -14440,23 +15567,25 @@ class MainWindow(QMainWindow):
                 return
 
         self.cfg_oc = ConfigFile(oc_path, "opencode")
-        self.cfg_tui = ConfigFile(tui_path, "tui")
+        self.cfg_tui = self._make_cli_config(tui_path)
         self.cfg_oc.load()
-        self.cfg_tui.load()
+        if not self.cfg_tui.legacy_tui:
+            self.cfg_tui.load()
 
         self.dirty_oc = False
-        self.dirty_tui = False
+        self.dirty_tui = bool(getattr(self.cfg_tui, "legacy_tui", False))
         self._snap_oc = False
         self._snap_tui = False
         self.undo_oc = UndoManager()
         self.undo_tui = UndoManager()
 
         oc_exists = oc_path.exists()
-        tui_exists = tui_path.exists()
-        self.status_bar.showMessage(
-            f"opencode.json [{'✓' if oc_exists else '✗'}]  "
-            f"tui.json [{'✓' if tui_exists else '✗'}]"
-        )
+        cli_exists = tui_path.exists()
+        message = (f"opencode.json [{'✓' if oc_exists else '✗'}]  "
+                   f"cli.json [{'✓' if cli_exists else '✗'}]")
+        if getattr(self.cfg_tui, "legacy_tui", False):
+            message += "  (legacy tui.json migrated in memory — save to create cli.json)"
+        self.status_bar.showMessage(message)
         self.refresh_tabs()
 
     def _update_catalog_status(self):
@@ -14503,9 +15632,22 @@ class MainWindow(QMainWindow):
             self._snap_oc = False
             self.undo_oc = UndoManager()
         elif kind == "tui":
-            self.cfg_tui = ConfigFile(Path(path), kind)
-            self.cfg_tui.load()
-            self.dirty_tui = False
+            source = Path(path)
+            if source.name.lower().startswith("tui"):
+                # V1 file: migrate in memory and target the V2 cli.json sibling.
+                old = ConfigFile(source, "tui")
+                old.load()
+                self.cfg_tui = ConfigFile(source.parent / "cli.json", "tui")
+                self.cfg_tui.data, self._legacy_cli_notes = convert_tui_to_cli(
+                    old.data if isinstance(old.data, dict) else {})
+                self.cfg_tui.legacy_tui = True
+                self.dirty_tui = True
+                self.status_bar.showMessage(
+                    "Legacy tui.json loaded as cli.json V2 — original file untouched")
+            else:
+                self.cfg_tui = self._make_cli_config(source)
+                self.cfg_tui.load()
+                self.dirty_tui = False
             self._snap_tui = False
             self.undo_tui = UndoManager()
         else:
@@ -14701,7 +15843,7 @@ class MainWindow(QMainWindow):
 
         for label, cfg, data, kind in [
             ("opencode.json", self.cfg_oc, oc_data, "opencode"),
-            ("tui.json", self.cfg_tui, tui_data, "tui"),
+            ("cli.json", self.cfg_tui, tui_data, "tui"),
         ]:
             if cfg is None or data is None:
                 continue
@@ -14729,9 +15871,9 @@ class MainWindow(QMainWindow):
             if ok:
                 self.dirty_tui = False
                 self._snap_tui = False
-                self.status_bar.showMessage(f"tui.json: {msg}")
+                self.status_bar.showMessage(f"cli.json: {msg}")
             else:
-                QMessageBox.critical(self, "Save Error (tui.json)", msg)
+                QMessageBox.critical(self, "Save Error (cli.json)", msg)
                 return
 
         self.refresh_tabs()
@@ -14742,7 +15884,7 @@ class MainWindow(QMainWindow):
             return
 
         for label, cfg, kind in [("opencode.json", self.cfg_oc, "opencode"),
-                                 ("tui.json", self.cfg_tui, "tui")]:
+                                 ("cli.json", self.cfg_tui, "tui")]:
             if cfg is None:
                 continue
             path, _ = QFileDialog.getSaveFileName(
@@ -14773,7 +15915,7 @@ class MainWindow(QMainWindow):
         if self.cfg_oc is None and self.cfg_tui is None:
             QMessageBox.information(self, "Export", "No file is currently open")
             return
-        for label, cfg in [("opencode", self.cfg_oc), ("tui", self.cfg_tui)]:
+        for label, cfg in [("opencode", self.cfg_oc), ("cli", self.cfg_tui)]:
             if cfg is None:
                 continue
             path, _ = QFileDialog.getSaveFileName(
@@ -14797,8 +15939,11 @@ class MainWindow(QMainWindow):
             return
         if self.cfg_oc and not self.cfg_oc.load():
             QMessageBox.warning(self, "Reload Error", self.cfg_oc.error or "Failed to reload opencode.json")
-        if self.cfg_tui and not self.cfg_tui.load():
-            QMessageBox.warning(self, "Reload Error", self.cfg_tui.error or "Failed to reload tui.json")
+        if self.cfg_tui:
+            if getattr(self.cfg_tui, "legacy_tui", False):
+                self.cfg_tui = self._make_cli_config(self.cfg_tui.path)
+            elif not self.cfg_tui.load():
+                QMessageBox.warning(self, "Reload Error", self.cfg_tui.error or "Failed to reload cli.json")
         self.dirty_oc = False
         self.dirty_tui = False
         self._snap_oc = False

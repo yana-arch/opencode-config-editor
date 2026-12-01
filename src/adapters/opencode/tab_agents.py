@@ -21,17 +21,11 @@ class AgentEditDialog(QDialog):
         idx = self.mode_combo.findData(cfg.get("mode", ""))
         self.mode_combo.setCurrentIndex(max(0, idx))
         form.addRow("Mode", self.mode_combo)
-        self.prompt_edit = QPlainTextEdit(cfg.get("prompt", "") or "")
+        self.prompt_edit = QPlainTextEdit(cfg.get("system", cfg.get("prompt", "")) or "")
         self.prompt_edit.setMaximumHeight(120)
-        form.addRow("Prompt", self.prompt_edit)
-        self.temp = self._double(-1000)
-        if isinstance(cfg.get("temperature"), (int, float)):
-            self.temp.setValue(cfg["temperature"])
-        form.addRow("Temperature", self.temp)
-        self.top_p = self._double(-1000)
-        if isinstance(cfg.get("top_p"), (int, float)):
-            self.top_p.setValue(cfg["top_p"])
-        form.addRow("Top P", self.top_p)
+        form.addRow("System prompt", self.prompt_edit)
+        self.variant_edit = QLineEdit(cfg.get("variant", "") or "")
+        form.addRow("Model variant (#)", self.variant_edit)
         self.steps = QSpinBox()
         # -1 == '(inherit)': the schema requires steps > 0, so a dialog that
         # was never touched must omit the key rather than write steps: 0.
@@ -47,8 +41,8 @@ class AgentEditDialog(QDialog):
         self.hidden.setChecked(bool(cfg.get("hidden", False)))
         form.addRow("Hidden", self.hidden)
         self.disable = QCheckBox("Disabled")
-        self.disable.setChecked(bool(cfg.get("disable", False)))
-        form.addRow("Disable", self.disable)
+        self.disable.setChecked(bool(cfg.get("disabled", cfg.get("disable", False))))
+        form.addRow("Disabled", self.disable)
         self.color_edit = QLineEdit(cfg.get("color", "") or "")
         self.color_edit.setPlaceholderText("#FF5733 or primary")
         form.addRow("Color", self.color_edit)
@@ -75,22 +69,21 @@ class AgentEditDialog(QDialog):
         return d
 
     def values(self) -> dict:
+        model = self.model_edit.text().strip()
+        variant = self.variant_edit.text().strip().lstrip("#")
+        if model and variant and "#" not in model:
+            model = f"{model}#{variant}"
         out = {
             "name": self.name_edit.text().strip(),
             "description": self.desc_edit.text(),
-            "model": self.model_edit.text().strip(),
+            "model": model,
             "mode": self.mode_combo.currentData() or "",
-            "prompt": self.prompt_edit.toPlainText(),
+            "system": self.prompt_edit.toPlainText(),
             "hidden": self.hidden.isChecked(),
-            "disable": self.disable.isChecked(),
+            "disabled": self.disable.isChecked(),
             "color": self.color_edit.text().strip(),
         }
-        if self.temp.value() != -1000:
-            out["temperature"] = self.temp.value()
-        if self.top_p.value() != -1000:
-            out["top_p"] = self.top_p.value()
         # 0 means "inherit": emit None so an existing steps value is removed.
-        # The schema (exclusiveMinimum: 0) rejects steps: 0.
         out["steps"] = self.steps.value() or None
         return out
 
@@ -134,7 +127,13 @@ class AgentsTab(QWidget):
         lay.addWidget(self.status)
 
     def _agents(self):
-        return self.app.cfg.data.get("agent", {}) if self.app.cfg else {}
+        if not self.app.cfg:
+            return {}
+        data = self.app.cfg.data
+        # V1 `agent` is read-only: edits always go to the V2 `agents` map.
+        current = data.get("agents")
+        return current if isinstance(current, dict) else (
+            data.get("agent", {}) if isinstance(data.get("agent"), dict) else {})
 
     def refresh(self):
         self._update_table(self._agents())
@@ -152,7 +151,8 @@ class AgentsTab(QWidget):
             if not isinstance(cfg, dict):
                 cfg = {}
             self.table.setItem(row, 0, QTableWidgetItem(name))
-            self.table.setItem(row, 1, QTableWidgetItem(cfg.get("description", "")))
+            self.table.setItem(row, 1, QTableWidgetItem(
+                cfg.get("description", "") or cfg.get("system", cfg.get("prompt", ""))[:60]))
             self.table.setItem(row, 2, QTableWidgetItem(cfg.get("mode", "")))
             self.table.setItem(row, 3, QTableWidgetItem(cfg.get("model", "") or ""))
             w = QWidget()
@@ -194,7 +194,7 @@ class AgentsTab(QWidget):
                 "Use Edit to change it.")
             return
         self.app.snapshot_state()
-        agents = self.app.cfg.data.setdefault("agent", {})
+        agents = self.app.cfg.data.setdefault("agents", {})
         agents[name] = {k: val for k, val in v.items() if val not in (None, "")}
         self.app.mark_dirty()
         self.refresh()
@@ -219,7 +219,7 @@ class AgentsTab(QWidget):
                 self, "Agent", f"An agent named '{newname}' already exists.")
             return
         self.app.snapshot_state()
-        agents = self.app.cfg.data.setdefault("agent", {})
+        agents = self.app.cfg.data.setdefault("agents", {})
         merged = dict(cfg)  # preserve unknown keys (permission, options, tools, ...)
         for k, val in v.items():
             if val in (None, ""):
@@ -238,10 +238,10 @@ class AgentsTab(QWidget):
             if not name:
                 return
         self.app.snapshot_state()
-        agents = self.app.cfg.data.setdefault("agent", {})
+        agents = self.app.cfg.data.setdefault("agents", {})
         agents.pop(name, None)
         if not agents:
-            self.app.cfg.data.pop("agent", None)
+            self.app.cfg.data.pop("agents", None)
         self.app.mark_dirty()
         self.refresh()
 

@@ -169,7 +169,7 @@ def test_build_spec_from_format_derives_name_for_target_model_id():
     fmt = app.ModelFormat.from_spec("zhipu", "glm-4-flash", {"name": "GLM 4 Flash", "attachment": True})
     spec = app.build_spec_from_format(fmt, "glm-5.3-flash")
     assert spec["name"] == "GLM 5.3 Flash"
-    assert spec["attachment"] is True
+    assert "attachment" not in spec  # V2 uses capabilities.input instead
 
 
 def test_from_spec_uses_humanized_name_when_missing():

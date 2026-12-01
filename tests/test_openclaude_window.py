@@ -141,7 +141,7 @@ def test_opencode_still_default(qapp, tmp_path, monkeypatch):
     monkeypatch.setattr(app, "SETTINGS_FILE", tmp_path / "s.ini")
     w = app.MainWindow(tmp_path)
     assert w.adapter.name == "opencode"
-    assert w.tabs.count() == 10
+    assert w.tabs.count() == 11
     w.close()
 
 

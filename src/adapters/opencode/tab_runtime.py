@@ -296,12 +296,14 @@ class RuntimeTab(BaseTab):
         aform.addRow("Watcher ignore", self.watcher_ignore)
         self.instructions = self._list(["instructions"], "path/glob", "instructions")
         aform.addRow("Instructions", self.instructions)
-        self.skills_paths = self._list(["skills", "paths"], "path", "skills")
-        aform.addRow("Skill paths", self.skills_paths)
-        self.skills_urls = self._list(["skills", "urls"], "url", "skills")
-        aform.addRow("Skill URLs", self.skills_urls)
+        # V2 combines paths and URLs into one ordered array (V1 map is read-only).
+        self.skills_paths = self._list(["skills"], "path or URL", "skills")
+        aform.addRow("Skills (paths + URLs)", self.skills_paths)
+        self.skills_urls = None
         self.tools = BoolMapEditor(self.app, ["tools"], on_change=self._t("tools"))
-        aform.addRow("Tools", self.tools)
+        aform.addRow("Tools (V1)", self.tools)
+        aform.addRow(QLabel("V2 expresses tool access as ordered 'permissions' rules "
+                            "(Permissions tab); V1 'tools' is read-only."))
         lay.addWidget(adv_box)
 
         # ---- Experimental ----
@@ -404,15 +406,17 @@ class RuntimeTab(BaseTab):
         comp = data.get("compaction") if isinstance(data.get("compaction"), dict) else {}
         self._set_checked(self.comp_auto, comp.get("auto", True))
         self._set_checked(self.comp_prune, comp.get("prune", False))
-        self._set_opt_spin(self.comp_reserved, comp.get("reserved"))
+        keep = comp.get("keep") if isinstance(comp.get("keep"), dict) else {}
+        self._set_opt_spin(self.comp_preserve, keep.get("tokens", comp.get("preserve_recent_tokens")))
+        self._set_opt_spin(self.comp_reserved, comp.get("buffer", comp.get("reserved")))
         self._set_opt_spin(self.comp_tail, comp.get("tail_turns"))
-        self._set_opt_spin(self.comp_preserve, comp.get("preserve_recent_tokens"))
 
         toolo = data.get("tool_output") if isinstance(data.get("tool_output"), dict) else {}
         self._set_spin(self.tool_lines, toolo.get("max_lines"))
         self._set_spin(self.tool_bytes, toolo.get("max_bytes"))
 
-        att = data.get("attachment", {}).get("image") if isinstance(data.get("attachment"), dict) else None
+        root = data.get("media") if isinstance(data.get("media"), dict) else data.get("attachment")
+        att = root.get("image") if isinstance(root, dict) else None
         att = att if isinstance(att, dict) else {}
         self._set_checked(self.att_resize, att.get("auto_resize", True))
         self._set_spin(self.att_w, att.get("max_width"))
@@ -424,7 +428,6 @@ class RuntimeTab(BaseTab):
         self.watcher_ignore.refresh()
         self.instructions.refresh()
         self.skills_paths.refresh()
-        self.skills_urls.refresh()
         self.tools.refresh()
 
         exp = data.get("experimental") if isinstance(data.get("experimental"), dict) else {}
@@ -432,11 +435,13 @@ class RuntimeTab(BaseTab):
         self._set_checked(self.exp_batch, exp.get("batch_tool", False))
         self._set_checked(self.exp_otel, exp.get("openTelemetry", False))
         self._set_checked(self.exp_loop, exp.get("continue_loop_on_deny", False))
-        self._set_spin(self.exp_mcp_timeout, exp.get("mcp_timeout"))
+        mcp = data.get("mcp") if isinstance(data.get("mcp"), dict) else {}
+        timeout = mcp.get("timeout") if isinstance(mcp.get("timeout"), dict) else {}
+        self._set_spin(self.exp_mcp_timeout, timeout.get("catalog", exp.get("mcp_timeout")))
         self.exp_primary_tools.refresh()
         self.policies.blockSignals(True)
         self.policies.setRowCount(0)
-        for pol in exp.get("policies", []) if isinstance(exp.get("policies"), list) else []:
+        for pol in data.get("policies", []) if isinstance(data.get("policies"), list) else []:
             if not isinstance(pol, dict):
                 continue
             r = self.policies.rowCount()
@@ -449,25 +454,23 @@ class RuntimeTab(BaseTab):
     # --- collect ---
     def collect(self, data):
         if "server" in self._touched:
-            srv = data.setdefault("server", {})
-            if not isinstance(srv, dict):
-                data["server"] = srv = {}
-            self._put(srv, "port", self.server_port.value() or None, None)
-            self._put(srv, "hostname", self.server_host.value(), "")
-            self._put(srv, "mdns", self.server_mdns.isChecked(), None)
-            self._put(srv, "mdnsDomain", self.server_mdns_domain.value(), "")
-            # collect from the root: data_path is absolute (["server","cors"])
-            self.server_cors.collect(data)
-            if not srv:
-                data.pop("server", None)
+            # V2 has no `server` config field (service options are CLI/env
+            # based); V1 values are shown read-only from refresh().
+            data.pop("server", None)
 
         if "compaction" in self._touched:
             comp = data.setdefault("compaction", {})
             self._put(comp, "auto", self.comp_auto.isChecked(), True)
-            self._put(comp, "prune", self.comp_prune.isChecked(), False)
-            self._put(comp, "reserved", self._opt_int(self.comp_reserved), None)
-            self._put(comp, "tail_turns", self._opt_int(self.comp_tail), None)
-            self._put(comp, "preserve_recent_tokens", self._opt_int(self.comp_preserve), None)
+            comp.pop("prune", None)
+            comp.pop("tail_turns", None)
+            tokens = self._opt_int(self.comp_preserve)
+            if tokens is not None:
+                comp["keep"] = {"tokens": tokens}
+            else:
+                comp.pop("keep", None)
+            self._put(comp, "buffer", self._opt_int(self.comp_reserved), None)
+            comp.pop("reserved", None)
+            comp.pop("preserve_recent_tokens", None)
             if not comp:
                 data.pop("compaction", None)
 
@@ -479,15 +482,21 @@ class RuntimeTab(BaseTab):
                 data.pop("tool_output", None)
 
         if "attachment" in self._touched:
-            att = data.setdefault("attachment", {}).setdefault("image", {})
+            media = data.get("media")
+            if not isinstance(media, dict):
+                media = data["media"] = {}
+            att = media.setdefault("image", {})
+            if not isinstance(att, dict):
+                att = media["image"] = {}
             self._put(att, "auto_resize", self.att_resize.isChecked(), True)
             self._put(att, "max_width", self.att_w.value() or None, None)
             self._put(att, "max_height", self.att_h.value() or None, None)
             self._put(att, "max_base64_bytes", self.att_bytes.value() or None, None)
             if not att:
-                data.get("attachment", {}).pop("image", None)
-            if not data.get("attachment", {}):
-                data.pop("attachment", None)
+                media.pop("image", None)
+            if not media:
+                data.pop("media", None)
+            data.pop("attachment", None)
 
         if "formatter" in self._touched:
             self.formatter.collect(data)
@@ -504,20 +513,34 @@ class RuntimeTab(BaseTab):
             self.instructions.collect(data)
         if "skills" in self._touched:
             self.skills_paths.collect(data)
-            self.skills_urls.collect(data)
-            if isinstance(data.get("skills"), dict) and not data["skills"]:
-                data.pop("skills")
         if "tools" in self._touched:
-            self.tools.collect(data)
+            temp = {}
+            self.tools.collect(temp)
+            tools = temp.get("tools")
+            if isinstance(tools, dict):
+                rules = data.get("permissions")
+                rules = list(rules) if isinstance(rules, list) else []
+                for action, enabled in tools.items():
+                    rules = [r for r in rules if not (
+                        isinstance(r, dict) and r.get("action") == action
+                        and r.get("resource") == "*")]
+                    rules.append({"action": action, "resource": "*",
+                                  "effect": "allow" if enabled else "deny"})
+                data["permissions"] = rules
 
         if "experimental" in self._touched:
-            exp = data.setdefault("experimental", {})
-            self._put(exp, "disable_paste_summary", self.exp_disable_paste.isChecked(), False)
-            self._put(exp, "batch_tool", self.exp_batch.isChecked(), False)
-            self._put(exp, "openTelemetry", self.exp_otel.isChecked(), False)
-            self._put(exp, "continue_loop_on_deny", self.exp_loop.isChecked(), False)
-            self._put(exp, "mcp_timeout", self.exp_mcp_timeout.value() or None, None)
-            self.exp_primary_tools.collect(data)
+            exp = data.get("experimental")
+            if not isinstance(exp, dict):
+                exp = data["experimental"] = {}
+            # V1-only experimental switches (batch_tool, openTelemetry,
+            # primary_tools, continue_loop_on_deny, disable_paste_summary) are
+            # not written: V2 ignores them. Use the converter to drop them.
+            timeout = self._opt_int(self.exp_mcp_timeout)
+            if timeout is not None:
+                mcp = data.get("mcp")
+                if not isinstance(mcp, dict):
+                    mcp = data["mcp"] = {}
+                mcp["timeout"] = {"catalog": timeout, "execution": timeout}
             pols = []
             for r in range(self.policies.rowCount()):
                 eff = self.policies.item(r, 0).text() if self.policies.item(r, 0) else ""
@@ -535,7 +558,10 @@ class RuntimeTab(BaseTab):
                     )
                     continue
                 pols.append({"effect": eff, "action": act, "resource": res})
-            self._put(exp, "policies", pols, [])
+            if pols:
+                existing = data.get("policies")
+                data["policies"] = (existing + pols) if isinstance(existing, list) else pols
+            exp.pop("policies", None)
             if not exp:
                 data.pop("experimental", None)
 

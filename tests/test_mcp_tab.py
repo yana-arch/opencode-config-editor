@@ -179,11 +179,13 @@ def test_edit_headers_refuses_local_entry(monkeypatch, mcp_tab):
 # ---------------------------------------------------------------------------
 
 def test_enable_all_skips_non_dict_entries(mcp_tab):
-    tab, fake = mcp_tab({"a": {"enabled": True}, "bad": "oops",
-                         "c": {"enabled": True}})
+    tab, fake = mcp_tab({"a": {"type": "local", "command": ["a"]},
+                         "bad": "oops",
+                         "c": {"type": "local", "command": ["c"]}})
     tab._set_all_enabled(False)
-    assert fake.cfg.data["mcp"]["a"]["enabled"] is False
-    assert fake.cfg.data["mcp"]["c"]["enabled"] is False
+    servers = fake.cfg.data["mcp"]["servers"]
+    assert servers["a"]["disabled"] is True
+    assert servers["c"]["disabled"] is True
     assert fake.cfg.data["mcp"]["bad"] == "oops"
     assert fake.dirty is True
 
